@@ -11,7 +11,7 @@ import DesignHistory, { type HistoryEntry } from './components/DesignHistory';
 import Toast, { type ToastMessage } from './components/Toast';
 import IntegratedIdeWorkspace from './components/IntegratedIdeWorkspace';
 import { Cpu, List, CircuitBoard, LayoutDashboard, ShieldCheck, BookOpen, Layers } from 'lucide-react';
-import { generateCircuit } from './services/aiCircuitEngine';
+import { CircuitGenerationError, generateCircuit } from './services/aiCircuitEngine';
 import type { CircuitDesign } from './types/circuit';
 
 const Circuit3DViewer = lazy(() => import('./components/Circuit3DViewer'));
@@ -56,7 +56,7 @@ function App() {
     return () => window.removeEventListener('keydown', handleKey);
   }, [design]);
 
-  const handlePromptSubmit = async (prompt: string, preset?: string) => {
+  const handlePromptSubmit = async (prompt: string, preset?: string, useGemini = false) => {
     generationController.current?.abort();
     const controller = new AbortController();
     generationController.current = controller;
@@ -71,7 +71,7 @@ function App() {
     }, 500);
 
     try {
-      const result = await generateCircuit(prompt, preset, controller.signal);
+      const result = await generateCircuit(prompt, preset, controller.signal, useGemini);
       if (requestSequence !== generationSequence.current || controller.signal.aborted) return;
       setDesign(result);
       setSelected3DComponentId(null);
@@ -81,7 +81,10 @@ function App() {
     } catch (error) {
       if (controller.signal.aborted || requestSequence !== generationSequence.current) return;
       const message = error instanceof Error ? error.message : 'Circuit generation failed.';
-      showToast(message, 'error');
+      const isOfflineCatalogMiss = error instanceof CircuitGenerationError
+        && error.status === 503
+        && message.includes('Gemini was not called');
+      showToast(message, isOfflineCatalogMiss ? 'info' : 'error');
     } finally {
       clearInterval(stepInterval);
       if (requestSequence === generationSequence.current) {

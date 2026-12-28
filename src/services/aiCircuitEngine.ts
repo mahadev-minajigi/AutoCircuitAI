@@ -471,7 +471,22 @@ export function generateCircuitLocal(prompt: string, preset?: string): CircuitDe
   throw new Error('This request needs the circuit-generation backend. Start the backend and configure GEMINI_API_KEY, or choose a listed Quick Start template. No unrelated circuit was substituted.');
 }
 
-export async function generateCircuit(prompt: string, preset?: string, signal?: AbortSignal): Promise<CircuitDesign> {
+export class CircuitGenerationError extends Error {
+  readonly status?: number;
+
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = 'CircuitGenerationError';
+    this.status = status;
+  }
+}
+
+export async function generateCircuit(
+  prompt: string,
+  preset?: string,
+  signal?: AbortSignal,
+  useGemini = false
+): Promise<CircuitDesign> {
   let response: Response;
   try {
     response = await fetch('/api/generate', {
@@ -479,7 +494,7 @@ export async function generateCircuit(prompt: string, preset?: string, signal?: 
       headers: { 'Content-Type': 'application/json' },
       cache: 'no-store',
       signal,
-      body: JSON.stringify({ prompt, preset }),
+      body: JSON.stringify({ prompt, preset, useGemini }),
     });
   } catch (error) {
     if (signal?.aborted) throw error;
@@ -496,7 +511,7 @@ export async function generateCircuit(prompt: string, preset?: string, signal?: 
     } catch {
       // Keep the HTTP status as an actionable error if the response is not JSON.
     }
-    throw new Error(detail);
+    throw new CircuitGenerationError(detail, response.status);
   }
 
   const data: CircuitDesign = await response.json();

@@ -28,7 +28,7 @@ flowchart LR
 
 ## Current Features
 
-- Natural-language design prompt with a Quick Start weather-station preset
+- Offline-first natural-language design prompt with Quick Start templates and supported local generators
 - Shared design model used by every result view
 - Interactive schematic with visible power, ground, I2C, SPI, and other signal nets
 - Interactive Three.js 3D + time circuit view with orbit, pan, zoom, component selection, and a scrub-able playback timeline for supported firmware outputs
@@ -45,7 +45,7 @@ flowchart LR
 - Analytic first-order RC charging/discharging for one ideal source, resistor, and capacitor in a validated series topology, including controls, readings, and voltage graph
 - Explicit simulation Start, Pause, Resume, Stop, and Reset controls; components without validated models are labeled visual-only/unsupported
 - Stale-generation protection, request cancellation, and no-store API requests
-- Clear error/clarification responses for unsupported prompts instead of unrelated fallback circuits
+- Offline catalog misses are reported without contacting Gemini by default or substituting an unrelated circuit
 - Responsive layout with page scrolling and mobile stacking
 
 ## Demo 1: IoT Weather Station
@@ -91,9 +91,10 @@ The schematic should show four separate SPI routes: SCK, MISO, MOSI, and CS. The
 ## Prompt Generation and Validation
 
 - Quick Start cards deliberately load their named curated template and receive a unique design ID on each request.
-- Typed prompts go to the configured Gemini provider first. `GEMINI_MODEL` can select an enabled Gemini model; the default is `gemini-3.5-flash-lite`. The backend validates unique component IDs/pins, named nets and terminals, model polarity/values, explicit requested parts, quantities, specified passive values, and LED topology before returning a design. Invalid generated JSON/designs receive one bounded correction attempt.
-- Provider quota/rate limits, authentication/model access, missing models, and invalid generated output receive separate actionable errors. Provider credentials and full provider response bodies are not returned to the browser. Check deployment function logs and provider quota when errors persist.
-- With no Gemini key, only a small set of specific curated patterns and battery-powered LED examples are synthesized locally. Unsupported prompts return a clear setup/clarification error. The app does not silently replace them with a weather station.
+- Typed prompts are checked against local deterministic generators and curated templates first. The **Quick Generate Offline** button does not call Gemini for unmatched prompts unless **Use Gemini for unmatched prompts** is explicitly enabled. Quick Start cards always load local templates.
+- When explicitly enabled, Gemini requests use the configured model (`GEMINI_MODEL`, default `gemini-3.5-flash-lite`). The backend validates unique component IDs/pins, named nets and terminals, model polarity/values, explicit requested parts, quantities, specified passive values, and LED topology before returning a design. Invalid generated JSON/designs receive one bounded correction attempt.
+- Gemini quota/rate limits, authentication/model access, missing models, and invalid generated output have separate actionable responses. Provider credentials and full provider response bodies are not returned to the browser. Gemini is opt-in because its provider can still be unavailable or at capacity.
+- Offline catalog misses return an informational message in the UI and never silently substitute a different circuit. A local match requires no Gemini key or provider availability.
 - Browser generation requests use `cache: no-store`; a newer request aborts the older one, and stale responses cannot replace the current design.
 - Natural-language output is still only a starting design. Verify module pinouts, ratings, protection, and wiring against manufacturer documentation before hardware assembly.
 
@@ -185,7 +186,7 @@ Start both services together:
 npm run dev:full
 ```
 
-Open the Vite URL shown in the terminal. The frontend runs on Vite and proxies `/api` requests to FastAPI on `http://127.0.0.1:8000`. Check backend availability at `http://127.0.0.1:8000/api/health`. To use Gemini locally, put `GEMINI_API_KEY=...` in the ignored `.env` file. Quick Start templates and the bounded battery/LED generator work without a key; other typed prompts report that a provider is needed.
+Open the Vite URL shown in the terminal. The frontend runs on Vite and proxies `/api` requests to FastAPI on `http://127.0.0.1:8000`. Check backend availability at `http://127.0.0.1:8000/api/health`. Offline-supported typed prompts and Quick Start templates work without Gemini. Gemini is optional: put `GEMINI_API_KEY=...` in the ignored `.env` file and enable **Use Gemini for unmatched prompts** when you want provider-backed generation.
 
 For local firmware compilation, install [Arduino CLI](https://docs.arduino.cc/arduino-cli/installation/) for Windows and make sure its installation folder is on `PATH`. Close and reopen PowerShell after installing it, then verify `arduino-cli version`. Install the board cores used by the selected target:
 
@@ -210,7 +211,7 @@ The production build runs TypeScript project checks followed by the Vite product
 
 ## Limitations
 
-- General natural-language circuit synthesis depends on the backend Gemini provider. Without its key, the app supports Quick Start templates, several existing curated MCU patterns, and a bounded battery/LED generator; other prompts return an error instead of an unrelated circuit.
+- Offline generation is limited to the documented local prompt families and curated templates. Unmatched prompts do not contact Gemini unless the user opts in; when opted in, provider quota, availability, and model errors remain possible.
 - Backend prompt checks validate declared connections and requested named parts/interfaces, but they are not a datasheet database or a complete electrical design-rule checker.
 - Numerical simulation covers DC source/resistor/LED networks and the single-series-RC transient topology only. Dynamic circuits and active components beyond that RC model are not simulated.
 - The 3D view uses the existing Three.js procedural component models and generated placement. It is an educational visualization, not a package-accurate CAD assembly or breadboard connectivity proof.

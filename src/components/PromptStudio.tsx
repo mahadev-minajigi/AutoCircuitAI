@@ -2,13 +2,14 @@ import React, { useState } from 'react';
 import { Sparkles, Terminal, Cpu, Rocket, Music } from 'lucide-react';
 
 interface PromptStudioProps {
-  onGenerate: (prompt: string, preset?: string) => void;
+  onGenerate: (prompt: string, preset?: string, useGemini?: boolean) => void;
   isGenerating: boolean;
 }
 
 const PromptStudio: React.FC<PromptStudioProps> = ({ onGenerate, isGenerating }) => {
   const defaultPrompt = 'Design a temperature, humidity and pressure monitoring system using ESP32, BME280 and OLED display.';
   const [prompt, setPrompt] = useState(defaultPrompt);
+  const [useGemini, setUseGemini] = useState(false);
 
   const presets = [
     { id: 'esp32-weather', label: 'IoT Weather Station', mcu: 'ESP32', description: 'BME280 + OLED via I2C', icon: Cpu },
@@ -41,7 +42,7 @@ const PromptStudio: React.FC<PromptStudioProps> = ({ onGenerate, isGenerating })
           onKeyDown={(e) => {
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();
-              if (prompt.trim() && !isGenerating) onGenerate(prompt.trim());
+              if (prompt.trim() && !isGenerating) onGenerate(prompt.trim(), undefined, useGemini);
             }
           }}
         />
@@ -62,14 +63,26 @@ const PromptStudio: React.FC<PromptStudioProps> = ({ onGenerate, isGenerating })
         <button
           className="btn-primary"
           style={{ width: '100%', marginTop: '12px', justifyContent: 'center', padding: '12px' }}
-          onClick={() => onGenerate(prompt.trim() || defaultPrompt)}
+          onClick={() => onGenerate(prompt.trim() || defaultPrompt, undefined, useGemini)}
           disabled={isGenerating || !prompt.trim()}
         >
           {isGenerating ? <Sparkles className="spin-icon" size={18} /> : <Sparkles size={18} />}
-          {isGenerating ? 'Synthesizing...' : 'Generate Design'}
+          {isGenerating ? 'Synthesizing...' : 'Quick Generate Offline'}
         </button>
 
-        <div className="shortcut-hint">Ctrl + Enter to generate</div>
+        <label className="provider-fallback-option">
+          <input
+            type="checkbox"
+            checked={useGemini}
+            onChange={event => setUseGemini(event.currentTarget.checked)}
+          />
+          <span>
+            <strong>Use Gemini for unmatched prompts</strong>
+            <small>Off by default. Offline designs work without provider access.</small>
+          </span>
+        </label>
+
+        <div className="shortcut-hint">Ctrl + Enter to quick generate offline</div>
       </div>
 
       <div className="prompt-section quick-start-section">

@@ -87,6 +87,7 @@ class CircuitDesign(BaseModel):
 class GenerateRequest(BaseModel):
     prompt: str = Field(min_length=3, max_length=4000)
     preset: Optional[str] = None
+    useGemini: bool = False
 
 class CompileRequest(BaseModel):
     source: str
@@ -2158,7 +2159,7 @@ def generate_circuit_endpoint(req: GenerateRequest, response: Response):
         return validated_curated(design)
 
     api_key = os.getenv("GEMINI_API_KEY")
-    if api_key and api_key != "your_gemini_api_key_here":
+    if req.useGemini and api_key and api_key != "your_gemini_api_key_here":
         try:
             return generate_with_gemini(req.prompt, api_key)
         except GeminiProviderError as error:
@@ -2184,4 +2185,6 @@ def generate_circuit_endpoint(req: GenerateRequest, response: Response):
             print(f"Unexpected circuit generation failure ({type(error).__name__}).")
             raise HTTPException(status_code=500, detail="An unexpected circuit-generation backend error occurred. Check the backend logs; no substitute circuit was returned.") from None
 
-    raise HTTPException(status_code=503, detail="No local design matched this prompt, and no AI provider is configured. Select a supported Quick Start or refine the prompt. No unrelated template was substituted.")
+    if req.useGemini and not api_key:
+        raise HTTPException(status_code=503, detail="No local design matched this prompt, and Gemini is not configured. Select a supported Quick Start or configure the backend provider; no unrelated template was substituted.")
+    raise HTTPException(status_code=503, detail="No local design matched this prompt yet. Try a Quick Start or a listed offline-supported prompt; Gemini was not called. No unrelated template was substituted.")

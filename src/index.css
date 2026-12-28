@@ -721,6 +721,18 @@ body {
   background: rgba(0,240,255,0.14);
   border-color: var(--accent-cyan);
 }
+.provider-fallback-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 12px;
+  color: var(--text-main);
+  font-size: .78rem;
+  cursor: pointer;
+}
+.provider-fallback-option input { margin-top: 3px; accent-color: var(--accent-cyan); }
+.provider-fallback-option span { display: flex; flex-direction: column; gap: 3px; }
+.provider-fallback-option small { color: var(--text-muted); font-size: .7rem; }
 .shortcut-hint {
   text-align: center;
   font-size: 0.72rem;

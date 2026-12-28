@@ -96,6 +96,14 @@ class CircuitGenerationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertIn("No unrelated template was substituted", response.json()["detail"])
 
+    def test_unmatched_prompt_does_not_call_gemini_by_default_even_when_configured(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-only-secret"}):
+            with patch("api.index.generate_with_gemini") as generate:
+                response = self.client.post("/api/generate", json={"prompt": "Arduino LED chaser"})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Gemini was not called", response.json()["detail"])
+        generate.assert_not_called()
+
     def test_curated_mcu_design_still_matches_its_explicit_request(self):
         response = self.client.post("/api/generate", json={"prompt": "STM32 flight controller using MPU6000 over SPI"})
         self.assertEqual(response.status_code, 200, response.text)
@@ -263,7 +271,7 @@ class CircuitGenerationTests(unittest.TestCase):
     def test_provider_failures_explain_next_steps_without_exposing_credentials(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-only-secret"}):
             with patch("api.index.generate_with_gemini", side_effect=GeminiProviderError(429)):
-                response = self.client.post("/api/generate", json={"prompt": "Arduino LED chaser"})
+                response = self.client.post("/api/generate", json={"prompt": "Arduino LED chaser", "useGemini": True})
         self.assertEqual(response.status_code, 502)
         self.assertIn("rate-limited", response.json()["detail"])
         self.assertNotIn("test-only-secret", response.text)
@@ -271,7 +279,7 @@ class CircuitGenerationTests(unittest.TestCase):
     def test_provider_unavailability_is_distinguished_from_invalid_design(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-only-secret"}):
             with patch("api.index.generate_with_gemini", side_effect=GeminiProviderError(503)):
-                response = self.client.post("/api/generate", json={"prompt": "Arduino LED chaser"})
+                response = self.client.post("/api/generate", json={"prompt": "Arduino LED chaser", "useGemini": True})
         self.assertEqual(response.status_code, 502)
         self.assertIn("temporarily unavailable or at capacity", response.json()["detail"])
         self.assertNotIn("test-only-secret", response.text)
@@ -298,7 +306,7 @@ class CircuitGenerationTests(unittest.TestCase):
                 "api.index.generate_with_gemini",
                 side_effect=GeneratedDesignValidationError("requested LED is missing"),
             ):
-                response = self.client.post("/api/generate", json={"prompt": "Arduino LED chaser"})
+                response = self.client.post("/api/generate", json={"prompt": "Arduino LED chaser", "useGemini": True})
         self.assertEqual(response.status_code, 502)
         self.assertIn("requested LED is missing", response.json()["detail"])
         self.assertIn("after two attempts", response.json()["detail"])
