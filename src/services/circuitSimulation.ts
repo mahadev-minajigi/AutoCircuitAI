@@ -10,6 +10,15 @@ export interface DcSimulationResult {
   warnings: string[];
 }
 
+export interface RcTransientResult {
+  supported: boolean;
+  message: string;
+  timeConstantSeconds?: number;
+  capacitorVoltage?: number;
+  resistorCurrent?: number;
+  supplyVoltage?: number;
+}
+
 type Terminal = { componentId: string; pin: string };
 
 class DisjointSet {
@@ -26,6 +35,98 @@ class DisjointSet {
 }
 
 const terminalKey = ({ componentId, pin }: Terminal) => `${componentId}.${pin}`;
+
+export function simulateRcTransient(
+  design: CircuitDesign,
+  elapsedSeconds: number,
+  mode: 'charge' | 'discharge',
+): RcTransientResult {
+  const components = design.components;
+  const sources = components.filter(component => component.electricalModel?.kind === 'dcSource');
+  const resistors = components.filter(component => component.electricalModel?.kind === 'resistor');
+  const capacitors = components.filter(component => component.electricalModel?.kind === 'capacitor');
+  const modeled = components.filter(component => component.electricalModel);
+  const fail = (message: string): RcTransientResult => ({ supported: false, message });
+
+  if (!Number.isFinite(elapsedSeconds) || elapsedSeconds < 0) return fail('Elapsed simulation time must be a non-negative number.');
+  if (sources.length !== 1 || resistors.length !== 1 || capacitors.length !== 1
+      || modeled.length !== components.length) {
+    return fail('RC transient simulation supports exactly one modeled DC source, resistor, and capacitor, with no other components.');
+  }
+
+  const source = sources[0];
+  const resistor = resistors[0];
+  const capacitor = capacitors[0];
+  const sourceModel = source.electricalModel;
+  const resistorModel = resistor.electricalModel;
+  const capacitorModel = capacitor.electricalModel;
+  if (sourceModel?.kind !== 'dcSource' || resistorModel?.kind !== 'resistor' || capacitorModel?.kind !== 'capacitor'
+      || !Number.isFinite(sourceModel.voltage) || sourceModel.voltage < 0
+      || !Number.isFinite(resistorModel.resistanceOhms) || resistorModel.resistanceOhms <= 0
+      || !Number.isFinite(capacitorModel.capacitanceFarads) || capacitorModel.capacitanceFarads <= 0
+      || !source.pins.includes(sourceModel.positivePin) || !source.pins.includes(sourceModel.negativePin)
+      || !capacitor.pins.includes(capacitorModel.positivePin) || !capacitor.pins.includes(capacitorModel.negativePin)) {
+    return fail('An RC component model has invalid values or terminal pins.');
+  }
+  if (resistor.pins.length !== 2 || capacitorModel.positivePin === capacitorModel.negativePin
+      || sourceModel.positivePin === sourceModel.negativePin) {
+    return fail('The RC circuit has invalid or ambiguous component terminals.');
+  }
+
+  const sets = new DisjointSet();
+  for (const mapping of design.pinMappings) {
+    if (!mapping.sourceComponentId || !mapping.sourceComponentPin) continue;
+    const from = components.find(component => component.id === mapping.sourceComponentId);
+    const to = components.find(component => component.id === mapping.componentId);
+    if (!from?.pins.includes(mapping.sourceComponentPin) || !to?.pins.includes(mapping.componentPin)) continue;
+    sets.union(terminalKey({ componentId: from.id, pin: mapping.sourceComponentPin }), terminalKey({ componentId: to.id, pin: mapping.componentPin }));
+  }
+  for (const net of design.nets ?? []) {
+    const terminals = net.terminals.filter(terminal =>
+      components.some(component => component.id === terminal.componentId && component.pins.includes(terminal.pin)),
+    ).map(terminalKey);
+    if (terminals.length > 1) terminals.slice(1).forEach(terminal => sets.union(terminals[0], terminal));
+  }
+  const node = (component: Component, pin: string) => sets.find(terminalKey({ componentId: component.id, pin }));
+  const supplyPositive = node(source, sourceModel.positivePin);
+  const supplyNegative = node(source, sourceModel.negativePin);
+  const resistorNodes = resistor.pins.map(pin => node(resistor, pin));
+  const capacitorPositive = node(capacitor, capacitorModel.positivePin);
+  const capacitorNegative = node(capacitor, capacitorModel.negativePin);
+  const connectedAsSeries = resistorNodes.some((terminal, index) =>
+    terminal === supplyPositive && resistorNodes[1 - index] === capacitorPositive,
+  ) && capacitorNegative === supplyNegative;
+  if (!connectedAsSeries || supplyPositive === supplyNegative || resistorNodes[0] === resistorNodes[1]) {
+    return fail('The declared connections do not form source positive → resistor → capacitor positive → source negative.');
+  }
+
+  const timeConstantSeconds = resistorModel.resistanceOhms * capacitorModel.capacitanceFarads;
+  const configuredInitialVoltage = capacitorModel.initialVoltage
+    ?? design.simulation?.initialCapacitorVoltage
+    ?? 0;
+  const initialVoltage = mode === 'discharge' && configuredInitialVoltage === 0
+    ? sourceModel.voltage
+    : configuredInitialVoltage;
+  if (!Number.isFinite(initialVoltage) || initialVoltage < 0 || initialVoltage > sourceModel.voltage) {
+    return fail('The capacitor initial voltage must be between zero and the declared supply voltage.');
+  }
+  const exponent = Math.exp(-elapsedSeconds / timeConstantSeconds);
+  const capacitorVoltage = mode === 'charge'
+    ? sourceModel.voltage + (initialVoltage - sourceModel.voltage) * exponent
+    : initialVoltage * exponent;
+  const resistorCurrent = mode === 'charge'
+    ? (sourceModel.voltage - capacitorVoltage) / resistorModel.resistanceOhms
+    : -capacitorVoltage / resistorModel.resistanceOhms;
+
+  return {
+    supported: true,
+    message: `Analytic first-order RC ${mode} response; ideal source, resistor, capacitor, and an ideal switch that connects the source only while charging. Discharge starts at the configured capacitor voltage (or the supply voltage when none is configured). No parasitics or component tolerances are modeled.`,
+    timeConstantSeconds,
+    capacitorVoltage,
+    resistorCurrent,
+    supplyVoltage: sourceModel.voltage,
+  };
+}
 
 function connectMapping(mapping: PinMapping, components: Map<string, Component>, sets: DisjointSet) {
   const target = components.get(mapping.componentId);

@@ -1,6 +1,6 @@
 import type { CircuitDesign, DrcRule } from '../types/circuit';
 import { buttonLedTemplate, motorControllerTemplate, templates } from '../data/circuitTemplates';
-import { solveDcCircuit } from './circuitSimulation';
+import { simulateRcTransient, solveDcCircuit } from './circuitSimulation';
 
 export function runDRC(design: CircuitDesign): DrcRule[] {
   const rules: DrcRule[] = [];
@@ -12,6 +12,11 @@ export function runDRC(design: CircuitDesign): DrcRule[] {
       rules.push({ type: 'Pass', message: `Passive DC circuit solved | Supply current ${dc.totalSupplyCurrent.toFixed(4)} A using declared source, resistor, and LED models. | Review the model assumptions before building.` });
       dc.warnings.forEach(message => rules.push({ type: 'Warning', message }));
     } else {
+      const rc = simulateRcTransient(design, 0, 'charge');
+      if (rc.supported) {
+        rules.push({ type: 'Pass', message: `Passive RC transient topology validated | ${rc.message} | Confirm capacitor voltage rating and resistor power rating before building.` });
+        return rules;
+      }
       rules.push({ type: 'Error', message: `No supported controller or electrical model | ${dc.message} | Add a modeled source or use a supported MCU design.` });
     }
     return rules;

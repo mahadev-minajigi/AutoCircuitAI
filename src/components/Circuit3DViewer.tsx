@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Activity, Clock3, Minus, Plus, RotateCcw, RotateCw, Sparkles, Waypoints, Zap } from 'lucide-react';
+import { Activity, Clock3, Minus, Pause, Play, Plus, RotateCcw, RotateCw, Sparkles, Square, Waypoints } from 'lucide-react';
 import type { CircuitDesign, Component, PinMapping } from '../types/circuit';
 import { analyzeFirmwareForSimulation, firmwareDrivesPin, getLedStatesAt, getOutputStateAt } from '../services/firmwareSimulation';
-import { solveDcCircuit } from '../services/circuitSimulation';
+import { simulateRcTransient, solveDcCircuit } from '../services/circuitSimulation';
 import './Circuit3DViewer.css';
 
 interface Circuit3DViewerProps {
@@ -55,14 +55,46 @@ function createPositions(components: Component[]) {
   const peripherals = components.filter(component => component.id !== mcu?.id);
   const radius = peripherals.length > 8 ? 128 : 105;
   const positions = new Map<string, PartPosition>();
+  const placed: Array<{ x: number; z: number; halfWidth: number; halfDepth: number }> = [];
   if (mcu) positions.set(mcu.id, { x: 0, z: 0 });
-  peripherals.forEach((component, index) => {
+  if (mcu) placed.push({ x: 0, z: 0, halfWidth: 29, halfDepth: 21 });
+  const ordered = [...peripherals].sort((a, b) => Number(Boolean(b.position)) - Number(Boolean(a.position)));
+  ordered.forEach((component, index) => {
     const angle = -Math.PI / 2 + (Math.PI * 2 * index) / Math.max(peripherals.length, 1);
+    const hinted = component.position
+      ? {
+        x: Math.max(-1, Math.min(1, component.position.x)) * radius,
+        z: Math.max(-1, Math.min(1, component.position.z)) * radius * 0.78,
+      }
+      : { x: Math.cos(angle) * radius, z: Math.sin(angle) * radius * 0.78 };
+    const [width, , depth] = componentDimensions(component);
+    const halfWidth = width / 2 + 8;
+    const halfDepth = depth / 2 + 8;
+    let resolved = hinted;
+    let attempt = 0;
+    let placedWithoutOverlap = false;
+    while (!placedWithoutOverlap) {
+      const offsetRadius = attempt === 0 ? 0 : 14 + Math.sqrt(attempt) * 13;
+      const offsetAngle = attempt * 2.399963;
+      const candidate = {
+        x: hinted.x + Math.cos(offsetAngle) * offsetRadius,
+        z: hinted.z + Math.sin(offsetAngle) * offsetRadius,
+      };
+      const overlaps = placed.some(part =>
+        Math.abs(candidate.x - part.x) < halfWidth + part.halfWidth
+        && Math.abs(candidate.z - part.z) < halfDepth + part.halfDepth,
+      );
+      if (!overlaps) {
+        resolved = candidate;
+        placedWithoutOverlap = true;
+      }
+      attempt += 1;
+    }
     positions.set(component.id, {
-      x: component.position ? Math.max(-1, Math.min(1, component.position.x)) * radius : Math.cos(angle) * radius,
-      z: component.position ? Math.max(-1, Math.min(1, component.position.z)) * radius * 0.78 : Math.sin(angle) * radius * 0.78,
+      ...resolved,
       rotation: component.position?.rotation ?? 0,
     });
+    placed.push({ ...resolved, halfWidth, halfDepth });
   });
   return { mcu, positions };
 }
@@ -475,18 +507,26 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
   const simulationPlanRef = useRef(simulationPlan);
   const dcSimulation = useMemo(() => solveDcCircuit(design), [design]);
   const dcSimulationRef = useRef(dcSimulation);
-  const [camera, setCamera] = useState({ labels: true, wires: true, powered: true });
+  const rcTopology = useMemo(() => simulateRcTransient(design, 0, 'charge'), [design]);
+  const rcTopologyRef = useRef(rcTopology);
+  const [rcMode, setRcMode] = useState<'charge' | 'discharge'>('charge');
   const [simulationTimeMs, setSimulationTimeMs] = useState(0);
+  const rcSimulation = useMemo(
+    () => simulateRcTransient(design, simulationTimeMs / 1000, rcMode),
+    [design, rcMode, simulationTimeMs],
+  );
+  const [camera, setCamera] = useState({ labels: true, wires: true, powered: true });
   const [renderError, setRenderError] = useState<string | null>(null);
   const mcu = design.components.find(component => component.category === 'MCU');
   const selectedComponent = design.components.find(component => component.id === selectedComponentId);
+  const visualOnlyComponents = design.components.filter(component =>
+    !component.electricalModel || component.electricalModel.kind === 'visualOnly',
+  );
 
   useEffect(() => { onSelectRef.current = onSelectComponent; }, [onSelectComponent]);
   useEffect(() => { simulationPlanRef.current = simulationPlan; }, [simulationPlan]);
   useEffect(() => { dcSimulationRef.current = dcSimulation; }, [dcSimulation]);
-  useEffect(() => {
-    simulationElapsedRef.current = 0;
-  }, [design.id]);
+  useEffect(() => { rcTopologyRef.current = rcTopology; }, [rcTopology]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -644,8 +684,19 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
     const animate = (time: number) => {
       controls.update();
       const activePlan = simulationPlanRef.current;
-      if (previousFrameTime > 0 && poweredRef.current && activePlan.isSupported) {
-        simulationElapsedRef.current = (simulationElapsedRef.current + time - previousFrameTime) % activePlan.durationMs;
+      const activeRc = rcTopologyRef.current;
+      const activeDuration = activeRc.supported
+        ? Math.max(1000, (activeRc.timeConstantSeconds ?? 1) * 5000)
+        : activePlan.durationMs;
+      if (previousFrameTime > 0 && poweredRef.current && (activePlan.isSupported || activeRc.supported)) {
+        const nextTime = simulationElapsedRef.current + time - previousFrameTime;
+        if (activeRc.supported && nextTime >= activeDuration) {
+          simulationElapsedRef.current = activeDuration;
+          poweredRef.current = false;
+          setCamera(current => ({ ...current, powered: false }));
+        } else {
+          simulationElapsedRef.current = activePlan.isSupported ? nextTime % activeDuration : nextTime;
+        }
       }
       previousFrameTime = time;
       const simulationElapsed = simulationElapsedRef.current;
@@ -783,15 +834,24 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
       if (object instanceof THREE.Mesh && object.geometry instanceof THREE.TubeGeometry) object.visible = !camera.wires;
     });
   };
-  const togglePowered = () => {
-    setCamera(current => ({ ...current, powered: !current.powered }));
-  };
-
   const componentCount = design.components.length;
   const connectionCount = design.pinMappings.length;
-  const timelineDuration = simulationPlan.isSupported ? simulationPlan.durationMs : 1000;
-  const timelineValue = simulationPlan.isSupported ? simulationTimeMs % timelineDuration : 0;
+  const timelineDuration = simulationPlan.isSupported
+    ? simulationPlan.durationMs
+    : rcTopology.supported ? Math.max(1000, (rcTopology.timeConstantSeconds ?? 1) * 5000) : 1000;
+  const timelineValue = simulationPlan.isSupported ? simulationTimeMs % timelineDuration : rcTopology.supported ? Math.min(simulationTimeMs, timelineDuration) : 0;
   const formattedTime = `${(timelineValue / 1000).toFixed(2)}s / ${(timelineDuration / 1000).toFixed(2)}s`;
+  const rcSupplyVoltage = rcSimulation.supplyVoltage ?? 0;
+  const rcGraphPath = rcTopology.supported
+    ? Array.from({ length: 41 }, (_, index) => {
+      const time = (timelineDuration / 1000) * index / 40;
+      const point = simulateRcTransient(design, time, rcMode);
+      const voltage = point.capacitorVoltage ?? 0;
+      const x = index * 10;
+      const y = 124 - (voltage / Math.max(rcSupplyVoltage, 0.001)) * 112;
+      return `${index === 0 ? 'M' : 'L'} ${x} ${y.toFixed(2)}`;
+    }).join(' ')
+    : '';
 
   return (
     <section className="circuit-3d-viewer" aria-label="Interactive circuit view">
@@ -810,10 +870,49 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
           <button onClick={resetCamera} title="Reset camera" aria-label="Reset camera"><RotateCw size={17} /></button>
           <button className={camera.wires ? 'selected' : ''} onClick={toggleWires} title="Toggle connection wires" aria-label="Toggle connection wires"><Waypoints size={17} /></button>
           <button className={camera.labels ? 'selected' : ''} onClick={() => setCamera(current => ({ ...current, labels: !current.labels }))} title="Toggle component labels" aria-label="Toggle component labels"><Sparkles size={16} /></button>
-          <button className={camera.powered ? 'powered' : ''} onClick={togglePowered} title={camera.powered ? 'Pause visual simulation' : 'Run visual simulation'} aria-label={camera.powered ? 'Pause simulation' : 'Run simulation'}><Zap size={17} /></button>
         </div>
-        <div className="circuit-3d-tip" title={dcSimulation.supported ? dcSimulation.message : simulationPlan.message}>{camera.powered ? (dcSimulation.supported ? `DC solved · ${(dcSimulation.totalSupplyCurrent * 1000).toFixed(2)} mA` : simulationPlan.isSupported ? 'Firmware outputs · visual model' : 'Firmware not simulated') : 'Simulation paused'} · {mcu?.name ?? 'Passive circuit'}</div>
+        <div className="circuit-3d-tip" title={dcSimulation.supported ? dcSimulation.message : rcSimulation.supported ? rcSimulation.message : simulationPlan.message}>{camera.powered ? (dcSimulation.supported ? `DC solved · ${(dcSimulation.totalSupplyCurrent * 1000).toFixed(2)} mA` : rcSimulation.supported ? `RC ${rcMode} transient` : simulationPlan.isSupported ? 'Firmware outputs · visual model' : 'Electrical model unsupported') : 'Simulation paused'} · {mcu?.name ?? 'Passive circuit'}</div>
       </div>
+      <div className="circuit-simulation-controls" role="group" aria-label="Simulation controls">
+        <button type="button" onClick={() => { simulationElapsedRef.current = 0; setSimulationTimeMs(0); setCamera(current => ({ ...current, powered: true })); }}><Play size={15} /> Start</button>
+        <button type="button" onClick={() => setCamera(current => ({ ...current, powered: false }))}><Pause size={15} /> Pause</button>
+        <button type="button" onClick={() => setCamera(current => ({ ...current, powered: true }))}><Play size={15} /> Resume</button>
+        <button type="button" onClick={() => setCamera(current => ({ ...current, powered: false }))}><Square size={14} /> Stop</button>
+        <button type="button" onClick={() => { simulationElapsedRef.current = 0; setSimulationTimeMs(0); setCamera(current => ({ ...current, powered: false })); }}><RotateCcw size={15} /> Reset</button>
+      </div>
+      {rcSimulation.supported && (
+        <div className="rc-simulation-readout" role="status" aria-label="Calculated RC transient readings">
+          <div className="rc-simulation-heading">
+            <div><strong>Calculated RC {rcMode} transient</strong><small>tau = {rcSimulation.timeConstantSeconds?.toPrecision(4)} s · {rcSimulation.message}</small></div>
+            <label>Response
+              <select value={rcMode} onChange={event => {
+                setRcMode(event.currentTarget.value as 'charge' | 'discharge');
+                simulationElapsedRef.current = 0;
+                setSimulationTimeMs(0);
+              }}>
+                <option value="charge">Charge from 0 V</option>
+                <option value="discharge">Discharge from supply voltage</option>
+              </select>
+            </label>
+          </div>
+          <div className="rc-live-values">
+            <span>Capacitor voltage <b>{(rcSimulation.capacitorVoltage ?? 0).toFixed(3)} V</b></span>
+            <span>Resistor current <b>{(Math.abs(rcSimulation.resistorCurrent ?? 0) * 1000).toFixed(3)} mA</b></span>
+            <span>Time <b>{(timelineValue / 1000).toFixed(3)} s</b></span>
+          </div>
+          <svg className="rc-transient-graph" viewBox="0 0 400 140" role="img" aria-label={`Calculated capacitor voltage during RC ${rcMode}`}>
+            <path d="M 0 124 H 400 M 0 68 H 400 M 0 12 H 400" />
+            <path className="rc-transient-curve" d={rcGraphPath} />
+          </svg>
+          <small>Analytic first-order response; parasitics, leakage, tolerance, and temperature effects are not simulated.</small>
+        </div>
+      )}
+      {visualOnlyComponents.length > 0 && (
+        <div className="visual-only-notice" role="note">
+          <strong>Visual-only (not electrically simulated):</strong>{' '}
+          {visualOnlyComponents.map(component => component.name).join(', ')}
+        </div>
+      )}
       {dcSimulation.supported && (
         <div className="dc-readout" role="status" aria-label="Calculated DC readings">
           <strong>Calculated DC operating point</strong>
@@ -832,11 +931,11 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
           <div className="component-inspector-pins">Pins: {selectedComponent.pins.join(', ')}</div>
         </aside>
       )}
-      <div className={`circuit-3d-timeline ${simulationPlan.isSupported ? 'is-supported' : ''}`}>
+      <div className={`circuit-3d-timeline ${simulationPlan.isSupported || rcTopology.supported ? 'is-supported' : ''}`}>
         <div className="circuit-3d-timeline-heading">
           <span><Clock3 size={14} /> TIME VIEW</span>
-          <strong>{simulationPlan.isSupported ? formattedTime : 'Unavailable for this sketch'}</strong>
-          <span className="circuit-3d-timeline-status"><Activity size={13} /> {simulationPlan.isSupported ? 'Firmware visual model' : 'No guessed behavior'}</span>
+          <strong>{simulationPlan.isSupported || rcTopology.supported ? formattedTime : 'Unavailable for this sketch'}</strong>
+          <span className="circuit-3d-timeline-status"><Activity size={13} /> {rcTopology.supported ? 'RC transient model' : simulationPlan.isSupported ? 'Firmware visual model' : 'No guessed behavior'}</span>
         </div>
         <input
           type="range"
@@ -844,10 +943,10 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
           max={timelineDuration}
           step={10}
           value={timelineValue}
-          disabled={!simulationPlan.isSupported}
-          aria-label="Scrub the firmware visual simulation timeline"
+          disabled={!simulationPlan.isSupported && !rcTopology.supported}
+          aria-label="Scrub the simulation timeline"
           onPointerDown={() => {
-            if (simulationPlan.isSupported) setCamera(current => ({ ...current, powered: false }));
+            if (simulationPlan.isSupported || rcTopology.supported) setCamera(current => ({ ...current, powered: false }));
           }}
           onChange={event => {
             const nextTime = Number(event.currentTarget.value);
@@ -856,7 +955,7 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
             setSimulationTimeMs(nextTime);
           }}
         />
-        <small>{dcSimulation.supported ? dcSimulation.message : simulationPlan.isSupported ? 'LED states and output pulses follow this modeled loop time. This is a visual preview, not an electrical simulation.' : simulationPlan.message}</small>
+        <small>{dcSimulation.supported ? dcSimulation.message : rcTopology.supported ? rcSimulation.message : simulationPlan.isSupported ? 'LED states and output pulses follow this modeled loop time. This is a visual preview, not an electrical simulation.' : simulationPlan.message}</small>
       </div>
       <footer className="circuit-3d-legend">
         {Object.entries(protocolColors).map(([protocol, color]) => (

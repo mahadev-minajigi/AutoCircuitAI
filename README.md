@@ -42,6 +42,8 @@ flowchart LR
 - Design-specific conceptual PCB placement preview
 - Explicit electrical model metadata for supported passive circuits, including distinct series and parallel LED topologies
 - Numerical DC voltage/current solving for source, resistor, and LED models, with solved current driving LED brightness
+- Analytic first-order RC charging/discharging for one ideal source, resistor, and capacitor in a validated series topology, including controls, readings, and voltage graph
+- Explicit simulation Start, Pause, Resume, Stop, and Reset controls; components without validated models are labeled visual-only/unsupported
 - Stale-generation protection, request cancellation, and no-store API requests
 - Clear error/clarification responses for unsupported prompts instead of unrelated fallback circuits
 - Responsive layout with page scrolling and mobile stacking
@@ -89,16 +91,53 @@ The schematic should show four separate SPI routes: SCK, MISO, MOSI, and CS. The
 ## Prompt Generation and Validation
 
 - Quick Start cards deliberately load their named curated template and receive a unique design ID on each request.
-- Typed prompts go to the configured Gemini provider first. The backend validates IDs, component pins, explicit requested parts, and interfaces before returning a design. Invalid provider output is retried once; provider or validation failure is shown as an error.
+- Typed prompts go to the configured Gemini provider first. `GEMINI_MODEL` can select an enabled Gemini model; the default is `gemini-3.5-flash-lite`. The backend validates unique component IDs/pins, named nets and terminals, model polarity/values, explicit requested parts, quantities, specified passive values, and LED topology before returning a design. Invalid generated JSON/designs receive one bounded correction attempt.
+- Provider quota/rate limits, authentication/model access, missing models, and invalid generated output receive separate actionable errors. Provider credentials and full provider response bodies are not returned to the browser. Check deployment function logs and provider quota when errors persist.
 - With no Gemini key, only a small set of specific curated patterns and battery-powered LED examples are synthesized locally. Unsupported prompts return a clear setup/clarification error. The app does not silently replace them with a weather station.
 - Browser generation requests use `cache: no-store`; a newer request aborts the older one, and stale responses cannot replace the current design.
 - Natural-language output is still only a starting design. Verify module pinouts, ratings, protection, and wiring against manufacturer documentation before hardware assembly.
+
+### Example prompt support status
+
+The local, deterministic generator currently supports these exact prompt classes:
+
+| Prompt | Offline status | What is validated |
+|---|---|---|
+| `9V battery LED with a suitable resistor` | Supported | One red LED, calculated series resistor, polarity, declared pins and DC operating point |
+| `Three LEDs in parallel and three LEDs in series` | Supported when each request specifies a DC supply voltage | LED/resistor counts, branch/string wiring, polarity, and DC operating point |
+| `RC charging circuit with 5V, 10k resistor and 100uF capacitor` | Supported | Source/resistor/capacitor values, series terminals, RC response, and transient calculations |
+| `Arduino Uno LED circuit with an external LED on D8 and a 220 ohm current-limiting resistor` | Supported offline | D8, one series resistor with requested value, LED polarity, GND return, and starter firmware |
+| `ESP32 pushbutton circuit that toggles an LED on GPIO18` | Supported offline | GPIO18 LED output, GPIO19 button using internal pull-up, 3.3V-compatible components, GND, and starter firmware |
+
+These two microcontroller examples are starter wiring/firmware designs, **not electrical simulations** of MCU GPIO or button behavior. Components without validated electrical models are explicitly visual-only. The Arduino LED starter holds the LED on; the ESP32 sketch lights it while the pushbutton is pressed.
+
+The automated offline prompt fixture exercises **50 phrasings across 10 curated request families** (LED, series/parallel LED, RC, Arduino LED/button/blink, ESP32 button LED, STM32 flight controller, and ESP32 weather station). These are tested phrasings routed to a smaller set of known templates/generators, **not 50 unique circuit designs**. Only these supported matches bypass the provider; other prompts are never mapped to an unrelated circuit.
+
+These requests require a configured Gemini provider; without it the app intentionally returns an unsupported/setup response rather than claiming success:
+
+| Prompt example | Offline status |
+|---|---|
+| LDR streetlight | Provider required; not locally verified |
+| Traffic light | Provider required; not locally verified |
+| 555 timer LED blinker | Provider required; not locally verified |
+| Arduino HC-SR04 distance detector | Provider required; not locally verified |
+| Temperature-controlled fan | Provider required; not locally verified |
+| Water-level indicator | Provider required; not locally verified |
+| Transistor-controlled motor | Provider required; not locally verified |
+| AND, OR, and XOR gates | Provider required; not locally verified |
+| Adjustable voltage divider | Provider required; not locally verified |
+| LED chaser | Provider required; not locally verified |
+| Arduino irrigation system | Provider required; not locally verified |
+
+Having a provider may produce a candidate design, but does not mean the design passed a datasheet, fabrication, or physical hardware review. Those claims require additional circuit-specific fixtures and electrical models.
 
 ## Numerical Simulation Support
 
 A deterministic modified-nodal DC solver is implemented for circuits whose declared electrical models consist only of ideal DC voltage sources, resistors, and piecewise-linear LEDs. It calculates node voltages and component currents, checks for floating/singular topologies, and drives the modeled LED glow from solved branch current. The passive LED examples use an ideal source and a nominal 2.0V red LED forward-drop model with a small series resistance.
 
-The solver does not model capacitors, inductors, motors, sensors, MCU firmware, switching transients, thermal effects, component tolerances, or device-specific nonlinear curves. Those parts are not presented as numerically simulated. Firmware timeline playback remains a separate, limited visual model for supported `digitalWrite()`/`delay()` sketches.
+The transient solver additionally calculates an analytic first-order series RC charge/discharge response, including capacitor voltage and resistor current. It supports exactly one ideal source, one resistor, and one capacitor in the declared validated topology; the interface's ideal switch selects charging or discharging. It does not model arbitrary capacitor networks or switching details.
+
+Neither solver models inductors, motors, sensors, MCU firmware, switching-device transients, thermal effects, component tolerances, breadboard parasitics, or device-specific nonlinear curves. Those parts are labeled visual-only/unsupported rather than given guessed electrical behavior. Firmware timeline playback remains a separate, limited visual model for supported `digitalWrite()`/`delay()` sketches.
 
 ## Project Structure
 
@@ -173,7 +212,7 @@ The production build runs TypeScript project checks followed by the Vite product
 
 - General natural-language circuit synthesis depends on the backend Gemini provider. Without its key, the app supports Quick Start templates, several existing curated MCU patterns, and a bounded battery/LED generator; other prompts return an error instead of an unrelated circuit.
 - Backend prompt checks validate declared connections and requested named parts/interfaces, but they are not a datasheet database or a complete electrical design-rule checker.
-- Numerical simulation covers DC resistor/source/LED networks only. Dynamic circuits and active components are not simulated by this solver.
+- Numerical simulation covers DC source/resistor/LED networks and the single-series-RC transient topology only. Dynamic circuits and active components beyond that RC model are not simulated.
 - The 3D view uses the existing Three.js procedural component models and generated placement. It is an educational visualization, not a package-accurate CAD assembly or breadboard connectivity proof.
 - Firmware playback only models straight-line `digitalWrite(HIGH/LOW)` and literal `delay(milliseconds)` statements in `loop()`. Conditions, PWM, sensors, and other firmware are labeled unsupported.
 - The PCB view remains conceptual; it does not produce manufacturing-ready board files.

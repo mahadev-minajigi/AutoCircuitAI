@@ -5,10 +5,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import List, Optional, Literal
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -91,6 +92,19 @@ class CompileRequest(BaseModel):
     source: str
     fqbn: str
 
+
+class GeminiProviderError(RuntimeError):
+    def __init__(self, status_code: Optional[int] = None):
+        self.status_code = status_code
+        super().__init__("The Gemini API request could not be completed.")
+
+
+class GeneratedDesignValidationError(RuntimeError):
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
 # ----------------- DRC Engine (Python implementation matching frontend) -----------------
 
 def run_drc(design: CircuitDesign) -> List[DrcRule]:
@@ -98,7 +112,7 @@ def run_drc(design: CircuitDesign) -> List[DrcRule]:
     mcu = next((c for c in design.components if c.category == 'MCU'), None)
 
     if not mcu:
-        passive_model_kinds = {'dcSource', 'resistor', 'led'}
+        passive_model_kinds = {'dcSource', 'resistor', 'led', 'capacitor'}
         if design.components and any((c.electricalModel or {}).get('kind') == 'dcSource' for c in design.components) and all(
             (c.electricalModel or {}).get('kind') in passive_model_kinds for c in design.components
         ):
@@ -828,9 +842,9 @@ CRITICAL ELECTRICAL RULES:
 15. Use unique component IDs and explicit sourceComponentId/sourceComponentPin endpoints for every connection between passive components. If a passive design needs a missing essential electrical specification, explain it in warnings instead of selecting an unrelated circuit.
 16. Optional position x and z values are normalized from -1.0 to 1.0 and should keep parts separated; rotation is in radians."""
 
-        model_name = 'gemini-2.5-flash-lite'
+        model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
         previous_output = ""
-        last_error: Optional[Exception] = None
+        last_error = ""
         for attempt in range(2):
             contents = prompt if attempt == 0 else (
                 "Revise your previous JSON to fix these validation errors. "
@@ -839,18 +853,17 @@ CRITICAL ELECTRICAL RULES:
                 f"Validation errors:\n{last_error}\n"
                 f"Previous JSON:\n{previous_output}"
             )
-            response = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    response_mime_type="application/json",
-                    temperature=0.2,
-                ),
-            )
-
-            previous_output = response.text or ""
             try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        response_mime_type="application/json",
+                        temperature=0.2,
+                    ),
+                )
+                previous_output = response.text or ""
                 if not previous_output:
                     raise ValueError("Gemini returned an empty response.")
                 design = CircuitDesign(**json.loads(previous_output))
@@ -864,14 +877,35 @@ CRITICAL ELECTRICAL RULES:
                 )
                 design.drcReport = run_drc(design)
                 return design
-            except Exception as error:
-                last_error = error
+            except (ValidationError, json.JSONDecodeError, ValueError, TypeError) as error:
+                if isinstance(error, ValidationError):
+                    issues = error.errors(include_input=False, include_context=False)
+                    last_error = "; ".join(
+                        f"{'.'.join(str(part) for part in issue.get('loc', ())) or 'design'}: {issue.get('msg', 'invalid value')}"
+                        for issue in issues[:6]
+                    )
+                else:
+                    last_error = str(error)[:500]
                 if attempt == 1:
-                    raise
-        raise ValueError("Gemini did not produce a valid circuit design.") from last_error
-    except Exception as e:
-        print(f"Remote circuit generation provider returned an error: {e}")
+                    raise GeneratedDesignValidationError(last_error or "The generated design did not match the required schema.") from None
+            except GeminiProviderError:
+                raise
+            except Exception as error:
+                status_code = getattr(error, "status_code", None)
+                if not isinstance(status_code, int):
+                    status_code = getattr(error, "code", None)
+                if not isinstance(status_code, int):
+                    status_code = None
+                if attempt == 0 and status_code in {500, 503}:
+                    time.sleep(0.5)
+                    last_error = f"The Gemini service temporarily returned HTTP {status_code}. Retry the original request and return the complete JSON design."
+                    continue
+                raise GeminiProviderError(status_code) from None
+    except (GeminiProviderError, GeneratedDesignValidationError):
         raise
+    except Exception as error:
+        print(f"Gemini generation setup failed ({type(error).__name__}).")
+        raise GeminiProviderError() from None
 
 def validate_generated_design(design: CircuitDesign) -> None:
     """Reject malformed Gemini output before it is presented as a circuit."""
@@ -882,10 +916,12 @@ def validate_generated_design(design: CircuitDesign) -> None:
     component_ids = [component.id for component in design.components]
     if len(component_ids) != len(set(component_ids)):
         raise ValueError("Generated design contains duplicate component IDs.")
-    if any(not component.name.strip() or not component.pins for component in design.components):
+    if any(not component.id.strip() or not component.name.strip() or not component.pins for component in design.components):
         raise ValueError("Every component must have a name and declared pin list.")
+    if any(any(not pin.strip() for pin in component.pins) or len(component.pins) != len(set(component.pins)) for component in design.components):
+        raise ValueError("Component pin names must be non-empty and unique within each component.")
     mcus = [component for component in design.components if component.category == 'MCU']
-    passive_kinds = {'dcSource', 'resistor', 'led'}
+    passive_kinds = {'dcSource', 'resistor', 'led', 'capacitor'}
     passive_dc = not mcus and any((component.electricalModel or {}).get('kind') == 'dcSource' for component in design.components) and all(
         (component.electricalModel or {}).get('kind') in passive_kinds for component in design.components
     )
@@ -896,9 +932,15 @@ def validate_generated_design(design: CircuitDesign) -> None:
     net_ids = [net.id for net in design.nets or []]
     if len(net_ids) != len(set(net_ids)):
         raise ValueError("Generated design contains duplicate electrical net IDs.")
+    net_names = [net.name.strip().casefold() for net in design.nets or []]
+    if len(net_names) != len(set(net_names)):
+        raise ValueError("Generated design contains duplicate electrical net names.")
     for net in design.nets or []:
         if not net.name.strip() or len(net.terminals) < 2:
             raise ValueError(f"Electrical net {net.id} must have a name and at least two terminals.")
+        terminal_keys = [(terminal.componentId, terminal.pin) for terminal in net.terminals]
+        if len(terminal_keys) != len(set(terminal_keys)):
+            raise ValueError(f"Electrical net {net.name} contains duplicate terminals.")
         for terminal in net.terminals:
             component = component_by_id.get(terminal.componentId)
             if component is None or terminal.pin not in component.pins:
@@ -909,14 +951,29 @@ def validate_generated_design(design: CircuitDesign) -> None:
             continue
         kind = model.get("kind")
         if kind == "resistor":
-            if len(component.pins) != 2 or not isinstance(model.get("resistanceOhms"), (int, float)) or model["resistanceOhms"] <= 0:
+            if len(component.pins) != 2 or not isinstance(model.get("resistanceOhms"), (int, float)) or not 0 < model["resistanceOhms"] < float("inf"):
                 raise ValueError(f"Resistor {component.name} needs two pins and a positive resistance value.")
         elif kind == "dcSource":
-            if model.get("positivePin") not in component.pins or model.get("negativePin") not in component.pins or not isinstance(model.get("voltage"), (int, float)) or model["voltage"] < 0:
+            if (model.get("positivePin") not in component.pins or model.get("negativePin") not in component.pins
+                    or model["positivePin"] == model["negativePin"]
+                    or not isinstance(model.get("voltage"), (int, float)) or not 0 <= model["voltage"] < float("inf")):
                 raise ValueError(f"DC source {component.name} has invalid polarity pins or voltage.")
         elif kind == "led":
-            if model.get("anodePin") not in component.pins or model.get("cathodePin") not in component.pins or not isinstance(model.get("forwardVoltage"), (int, float)) or model["forwardVoltage"] <= 0:
+            forward_voltage = model.get("forwardVoltage")
+            series_resistance = model.get("seriesResistanceOhms", 2)
+            if (model.get("anodePin") not in component.pins or model.get("cathodePin") not in component.pins
+                    or model["anodePin"] == model["cathodePin"]
+                    or not isinstance(forward_voltage, (int, float)) or not 0 < forward_voltage < float("inf")
+                    or not isinstance(series_resistance, (int, float)) or not 0 < series_resistance < float("inf")):
                 raise ValueError(f"LED {component.name} has invalid pins or forward-voltage model.")
+        elif kind == "capacitor":
+            capacitance = model.get("capacitanceFarads")
+            if (len(component.pins) != 2 or not isinstance(capacitance, (int, float))
+                    or not 0 < capacitance < float("inf")
+                    or model.get("positivePin") not in component.pins
+                    or model.get("negativePin") not in component.pins
+                    or model["positivePin"] == model["negativePin"]):
+                raise ValueError(f"Capacitor {component.name} needs two distinct polarity pins and a positive capacitance.")
         elif kind == "visualOnly":
             if not isinstance(model.get("reason"), str) or not model["reason"].strip():
                 raise ValueError(f"Visual-only component {component.name} must explain its unsupported model.")
@@ -991,6 +1048,101 @@ def validate_prompt_requirements(prompt: str, design: CircuitDesign) -> None:
         actual_count = sum(1 for component in design.components if component.category == "Actuator" and re.search(r"\bled\b", component.name, re.IGNORECASE))
         if actual_count != requested_count:
             errors.append(f"requested {requested_count} LEDs but the design contains {actual_count}")
+
+    resistor_value = re.search(r"\b(\d+(?:\.\d+)?)\s*(k|m)?\s*(?:ohms?|Ω)", prompt, re.IGNORECASE)
+    if resistor_value:
+        multiplier = {"k": 1_000, "m": 1_000_000}.get((resistor_value.group(2) or "").lower(), 1)
+        requested_ohms = float(resistor_value.group(1)) * multiplier
+        modeled_resistors = [
+            component for component in design.components
+            if (component.electricalModel or {}).get("kind") == "resistor"
+        ]
+        if modeled_resistors and not any(
+            abs((component.electricalModel or {}).get("resistanceOhms", 0) - requested_ohms)
+            <= max(1e-6, requested_ohms * 0.001)
+            for component in modeled_resistors
+        ):
+            errors.append(f"the requested {requested_ohms:g} ohm resistor value is not present in the electrical models")
+    capacitance_value = re.search(r"\b(\d+(?:\.\d+)?)\s*(p|n|u|µ|μ|m)?\s*(?:f|farads?)\b", prompt, re.IGNORECASE)
+    if capacitance_value:
+        capacitance_scale = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "μ": 1e-6, "m": 1e-3}
+        requested_farads = float(capacitance_value.group(1)) * capacitance_scale.get((capacitance_value.group(2) or "").lower(), 1)
+        modeled_capacitors = [
+            component for component in design.components
+            if (component.electricalModel or {}).get("kind") == "capacitor"
+        ]
+        if modeled_capacitors and not any(
+            abs((component.electricalModel or {}).get("capacitanceFarads", 0) - requested_farads)
+            <= max(1e-15, requested_farads * 0.001)
+            for component in modeled_capacitors
+        ):
+            errors.append(f"the requested {requested_farads:g} F capacitor value is not present in the electrical models")
+
+    arrangement = "parallel" if re.search(r"\bparallel\b", prompt, re.IGNORECASE) else "series" if re.search(r"\bseries\b", prompt, re.IGNORECASE) else None
+    if arrangement and led_quantity:
+        modeled_leds = [component for component in design.components if (component.electricalModel or {}).get("kind") == "led"]
+        modeled_resistors = [component for component in design.components if (component.electricalModel or {}).get("kind") == "resistor"]
+        if modeled_leds and modeled_resistors:
+            expected_resistors = requested_count if arrangement == "parallel" else 1
+            if len(modeled_resistors) != expected_resistors:
+                errors.append(f"{arrangement} LED topology requires {expected_resistors} modeled current-limiting resistor(s)")
+            sources = [component for component in design.components if (component.electricalModel or {}).get("kind") == "dcSource"]
+            if len(sources) == 1:
+                parent = {}
+
+                def find_terminal(terminal):
+                    parent.setdefault(terminal, terminal)
+                    if parent[terminal] != terminal:
+                        parent[terminal] = find_terminal(parent[terminal])
+                    return parent[terminal]
+
+                def join_terminals(first, second):
+                    parent[find_terminal(first)] = find_terminal(second)
+
+                for mapping in design.pinMappings:
+                    source = next((component for component in design.components if component.id == mapping.sourceComponentId), None) if mapping.sourceComponentId else next((component for component in design.components if component.category == "MCU"), None)
+                    target = next((component for component in design.components if component.id == mapping.componentId), None)
+                    source_pin = mapping.sourceComponentPin or mapping.mcuPin
+                    if source and target and source_pin in source.pins and mapping.componentPin in target.pins:
+                        join_terminals((source.id, source_pin), (target.id, mapping.componentPin))
+                for net in design.nets or []:
+                    if net.terminals:
+                        first = net.terminals[0]
+                        for terminal in net.terminals[1:]:
+                            join_terminals((first.componentId, first.pin), (terminal.componentId, terminal.pin))
+
+                source_model = sources[0].electricalModel or {}
+                positive = find_terminal((sources[0].id, source_model.get("positivePin")))
+                negative = find_terminal((sources[0].id, source_model.get("negativePin")))
+                if arrangement == "parallel":
+                    for led in modeled_leds:
+                        led_model = led.electricalModel or {}
+                        anode = find_terminal((led.id, led_model.get("anodePin")))
+                        cathode = find_terminal((led.id, led_model.get("cathodePin")))
+                        branch_resistor = next((
+                            resistor for resistor in modeled_resistors
+                            if positive in {find_terminal((resistor.id, pin)) for pin in resistor.pins}
+                            and anode in {find_terminal((resistor.id, pin)) for pin in resistor.pins}
+                        ), None)
+                        if branch_resistor is None or cathode != negative:
+                            errors.append(f"parallel LED {led.name} is missing a source-positive/resistor/anode path or negative return")
+                else:
+                    first_model = modeled_leds[0].electricalModel or {}
+                    first_anode = find_terminal((modeled_leds[0].id, first_model.get("anodePin")))
+                    if not any(
+                        positive in {find_terminal((resistor.id, pin)) for pin in resistor.pins}
+                        and first_anode in {find_terminal((resistor.id, pin)) for pin in resistor.pins}
+                        for resistor in modeled_resistors
+                    ):
+                        errors.append("series LED string has no modeled resistor from source positive to the first LED anode")
+                    for left, right in zip(modeled_leds, modeled_leds[1:]):
+                        left_cathode = (left.electricalModel or {}).get("cathodePin")
+                        right_anode = (right.electricalModel or {}).get("anodePin")
+                        if find_terminal((left.id, left_cathode)) != find_terminal((right.id, right_anode)):
+                            errors.append("series LED string has a broken cathode-to-anode connection")
+                    last_model = modeled_leds[-1].electricalModel or {}
+                    if find_terminal((modeled_leds[-1].id, last_model.get("cathodePin"))) != negative:
+                        errors.append("series LED string does not return its final cathode to source negative")
 
     requested_boards = [
         (r"\b(?:arduino\s*uno|uno)\b", r"\barduino\s*uno\b", "Arduino Uno"),
@@ -1312,6 +1464,95 @@ void loop() {
     )
     design.drcReport = run_drc(design)
     return design
+
+def requested_resistor_value(prompt: str, default_ohms: float) -> float:
+    match = re.search(r"\b(\d+(?:\.\d+)?)\s*(k)?\s*(?:ohms?\b|Ω)", prompt, re.IGNORECASE)
+    if not match:
+        return default_ohms
+    return float(match.group(1)) * (1000 if match.group(2) else 1)
+
+
+def make_arduino_led_design(prompt: str) -> CircuitDesign:
+    resistor_ohms = requested_resistor_value(prompt, 330)
+    led_current = (5.0 - 2.0) / resistor_ohms
+    resistor_power = led_current * led_current * resistor_ohms
+    if resistor_ohms <= 0 or led_current > 0.020 or resistor_power > 0.25:
+        raise HTTPException(status_code=422, detail="Choose a positive resistor that keeps the 5V LED branch at or below 20mA and 0.25W.")
+
+    components = [
+        Component(id="u1", name="Arduino Uno R3", description="5V development board. D8 drives one external indicator LED through a series resistor.", category="MCU", package="Dev board", estimatedCost=600, pins=["5V", "GND", "D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12", "D13", "A0", "A1", "A2", "A3", "A4", "A5"], operatingVoltage=5, maxCurrent_mA=50, position={"x": 0, "z": 0}),
+        Component(id="r1", name=f"{resistor_ohms:g} ohm LED resistor", description="Series current limiter between D8 and the LED anode.", category="Passive", package="Axial resistor", estimatedCost=2, pins=["1", "2"], electricalModel={"kind": "resistor", "resistanceOhms": resistor_ohms}, position={"x": 0.45, "z": -0.25}),
+        Component(id="d1", name="Red indicator LED", description="Anode is driven from Arduino D8 through the resistor; cathode returns to GND. The microcontroller output stage is not DC-simulated.", category="Actuator", package="5mm LED", estimatedCost=3, pins=["ANODE", "CATHODE"], operatingVoltage=2, maxCurrent_mA=led_current * 1000, electricalModel={"kind": "visualOnly", "reason": "Firmware-controlled LED with MCU GPIO output; the DC solver does not model MCU output stages."}, position={"x": 0.8, "z": 0.35}),
+    ]
+    design = CircuitDesign(
+        id=f"arduino-led-{uuid.uuid4().hex[:8]}",
+        title="Arduino Uno LED Output",
+        description=f"One external red LED is connected to Arduino Uno D8 through a {resistor_ohms:g} ohm resistor and set HIGH by the starter sketch. This is a simple firmware example, not a numerically simulated MCU output circuit. Requested project: {prompt}",
+        components=components,
+        pinMappings=[
+            PinMapping(mcuPin="D8", componentId="r1", componentPin="1", protocol="GPIO", description="Arduino D8 output to the series resistor."),
+            PinMapping(mcuPin="2", sourceComponentId="r1", sourceComponentPin="2", componentId="d1", componentPin="ANODE", protocol="GPIO", description="Resistor output to LED anode."),
+            PinMapping(mcuPin="GND", componentId="d1", componentPin="CATHODE", protocol="GND", description="LED cathode returns to Arduino ground."),
+        ],
+        firmwareCode="""const int ledPin = 8;
+
+void setup() {
+  pinMode(ledPin, OUTPUT);
+  digitalWrite(ledPin, HIGH);
+}
+
+void loop() {
+}""",
+        warnings=["Starter behavior holds the LED on. Verify LED polarity and resistor power rating before wiring; the MCU GPIO stage is visual-only and not electrically simulated."],
+    )
+    design.drcReport = run_drc(design)
+    return design
+
+
+def make_esp32_pushbutton_led_design(prompt: str) -> CircuitDesign:
+    resistor_ohms = requested_resistor_value(prompt, 330)
+    led_current = (3.3 - 2.0) / resistor_ohms
+    resistor_power = led_current * led_current * resistor_ohms
+    if resistor_ohms <= 0 or led_current > 0.020 or resistor_power > 0.25:
+        raise HTTPException(status_code=422, detail="Choose a positive resistor that keeps the 3.3V LED branch at or below 20mA and 0.25W.")
+
+    components = [
+        Component(id="u1", name="ESP32-WROOM-32 Development Board", description="3.3V logic board. GPIO18 drives the LED and GPIO19 reads the pushbutton using the internal pull-up.", category="MCU", package="Development board", estimatedCost=350, pins=["5V", "3V3", "GND", "GPIO18", "GPIO19"], operatingVoltage=3.3, maxCurrent_mA=250, position={"x": 0, "z": 0}),
+        Component(id="sw1", name="Normally-open pushbutton", description="Connect between GPIO19 and GND. Firmware uses INPUT_PULLUP, so a press reads LOW.", category="Actuator", package="Tactile switch", estimatedCost=10, pins=["1", "2"], operatingVoltage=3.3, maxCurrent_mA=1, position={"x": 0.55, "z": -0.4}),
+        Component(id="r1", name=f"{resistor_ohms:g} ohm LED resistor", description="Series current limiter for the LED driven by GPIO18.", category="Passive", package="Axial resistor", estimatedCost=2, pins=["1", "2"], electricalModel={"kind": "resistor", "resistanceOhms": resistor_ohms}, position={"x": 0.45, "z": 0.15}),
+        Component(id="d1", name="Red indicator LED", description="Anode connects to GPIO18 through the resistor; cathode returns to GND. The MCU output stage is not DC-simulated.", category="Actuator", package="5mm LED", estimatedCost=3, pins=["ANODE", "CATHODE"], operatingVoltage=2, maxCurrent_mA=led_current * 1000, electricalModel={"kind": "visualOnly", "reason": "Firmware-controlled LED with MCU GPIO output; the DC solver does not model MCU output stages."}, position={"x": 0.85, "z": 0.45}),
+    ]
+    design = CircuitDesign(
+        id=f"esp32-button-led-{uuid.uuid4().hex[:8]}",
+        title="ESP32 Pushbutton LED",
+        description=f"GPIO19 reads a normally-open pushbutton with the internal pull-up; GPIO18 controls one LED through a {resistor_ohms:g} ohm resistor. This is a simple firmware starter, not a validated product design. Requested project: {prompt}",
+        components=components,
+        pinMappings=[
+            PinMapping(mcuPin="GPIO19", componentId="sw1", componentPin="1", protocol="GPIO", description="Pushbutton input; use INPUT_PULLUP."),
+            PinMapping(mcuPin="GND", componentId="sw1", componentPin="2", protocol="GND", description="Other button terminal to common ground."),
+            PinMapping(mcuPin="GPIO18", componentId="r1", componentPin="1", protocol="GPIO", description="GPIO18 output to LED series resistor."),
+            PinMapping(mcuPin="2", sourceComponentId="r1", sourceComponentPin="2", componentId="d1", componentPin="ANODE", protocol="GPIO", description="Resistor output to LED anode."),
+            PinMapping(mcuPin="GND", componentId="d1", componentPin="CATHODE", protocol="GND", description="LED cathode returns to common ground."),
+        ],
+        firmwareCode="""const int buttonPin = 19;
+const int ledPin = 18;
+
+void setup() {
+  pinMode(buttonPin, INPUT_PULLUP);
+  pinMode(ledPin, OUTPUT);
+  digitalWrite(ledPin, LOW);
+}
+
+void loop() {
+  const bool pressed = digitalRead(buttonPin) == LOW;
+  digitalWrite(ledPin, pressed ? HIGH : LOW);
+  delay(10);
+}""",
+        warnings=["Use a 3.3V-compatible ESP32 board. The button must connect GPIO19 to GND; GPIO inputs are not 5V tolerant. Verify LED polarity and resistor power rating. MCU GPIO electrical behavior is visual-only."],
+    )
+    design.drcReport = run_drc(design)
+    return design
+
 
 def make_arduino_motor_speed_design(prompt: str) -> CircuitDesign:
     components = [
@@ -1696,12 +1937,89 @@ def make_passive_led_design(prompt: str, arrangement: str, led_count: int, suppl
     design.drcReport = run_drc(design)
     return design
 
+def make_rc_design(prompt: str, supply_voltage: float, resistance_ohms: float, capacitance_farads: float, initial_voltage: float) -> CircuitDesign:
+    if not 0 < supply_voltage <= 24:
+        raise HTTPException(status_code=422, detail="The local RC example supports a DC supply above 0V and no greater than 24V.")
+    if resistance_ohms <= 0 or supply_voltage / resistance_ohms > 0.020:
+        raise HTTPException(status_code=422, detail="Choose a positive resistor value that limits the initial RC current to 20mA or less.")
+    if supply_voltage * supply_voltage / resistance_ohms > 0.25:
+        raise HTTPException(status_code=422, detail="The specified resistor would exceed a 0.25W power rating at this supply voltage.")
+    if not 0 < capacitance_farads < 10:
+        raise HTTPException(status_code=422, detail="Specify a positive capacitor value below 10F for the local RC example.")
+    if not 0 <= initial_voltage <= supply_voltage:
+        raise HTTPException(status_code=422, detail="The capacitor initial voltage must be between zero and the supply voltage.")
+
+    capacitor_label = f"{capacitance_farads:g} F capacitor"
+    components = [
+        Component(id="source", name=f"{supply_voltage:g}V DC source", description="Ideal DC source for the supported first-order RC response.", category="Power", package="DC supply", estimatedCost=80.0, pins=["positive", "negative"], operatingVoltage=supply_voltage, electricalModel={"kind": "dcSource", "voltage": supply_voltage, "positivePin": "positive", "negativePin": "negative"}, position={"x": -0.75, "z": 0.0}),
+        Component(id="r1", name=f"{resistance_ohms:g} ohm resistor", description="Series resistor sets the RC time constant and limits initial current.", category="Passive", package="Axial resistor", estimatedCost=2.0, pins=["1", "2"], electricalModel={"kind": "resistor", "resistanceOhms": resistance_ohms}, position={"x": 0.0, "z": -0.4}),
+        Component(id="c1", name=capacitor_label, description="Polarized capacitor modeled for first-order charging and discharging.", category="Passive", package="Electrolytic capacitor", estimatedCost=5.0, pins=["positive", "negative"], electricalModel={"kind": "capacitor", "capacitanceFarads": capacitance_farads, "positivePin": "positive", "negativePin": "negative", "initialVoltage": initial_voltage}, position={"x": 0.7, "z": 0.3}),
+    ]
+    net_terminals = {
+        "vplus": [NetTerminal(componentId="source", pin="positive"), NetTerminal(componentId="r1", pin="1")],
+        "junction": [NetTerminal(componentId="r1", pin="2"), NetTerminal(componentId="c1", pin="positive")],
+        "gnd": [NetTerminal(componentId="c1", pin="negative"), NetTerminal(componentId="source", pin="negative")],
+    }
+    mappings = [
+        PinMapping(mcuPin="positive", sourceComponentId="source", sourceComponentPin="positive", componentId="r1", componentPin="1", protocol="Power", description="Source positive to resistor input.", netId="vplus"),
+        PinMapping(mcuPin="2", sourceComponentId="r1", sourceComponentPin="2", componentId="c1", componentPin="positive", protocol="GPIO", description="Resistor output to capacitor positive.", netId="junction"),
+        PinMapping(mcuPin="negative", sourceComponentId="c1", sourceComponentPin="negative", componentId="source", componentPin="negative", protocol="GND", description="Capacitor negative returns to source negative.", netId="gnd"),
+    ]
+    design = CircuitDesign(
+        id=f"rc-transient-{uuid.uuid4().hex[:10]}",
+        title="RC Capacitor Transient",
+        description=f"A {resistance_ohms:g} ohm resistor and {capacitance_farads:g} F capacitor in series across a {supply_voltage:g}V source. The simulator calculates the capacitor voltage and resistor current over time.",
+        components=components,
+        pinMappings=mappings,
+        nets=[
+            ElectricalNet(id="vplus", name="VPLUS", terminals=net_terminals["vplus"]),
+            ElectricalNet(id="junction", name="RC_JUNCTION", terminals=net_terminals["junction"]),
+            ElectricalNet(id="gnd", name="GND", terminals=net_terminals["gnd"]),
+        ],
+        firmwareCode="No firmware: this is a passive RC circuit.",
+        warnings=["The transient simulator assumes an ideal source, resistor, capacitor, and ideal switch; verify capacitor voltage rating and resistor power rating before building."],
+        simulation={"support": "rc-transient", "assumptions": ["First-order series RC circuit", "Ideal source, resistor, capacitor, and ideal switch", "No parasitics, leakage, tolerance, or temperature effects"], "initialCapacitorVoltage": initial_voltage},
+    )
+    design.drcReport = run_drc(design)
+    return design
+
+
+def parse_rc_prompt(prompt: str) -> Optional[CircuitDesign]:
+    text = re.sub(r"\s+", " ", prompt.lower())
+    if not re.search(r"\brc\b|resistor[- ]capacitor|capacitor.{0,30}(?:charg|discharg)|(?:charg|discharg).{0,30}capacitor", text):
+        return None
+
+    voltage_match = re.search(r"\b(\d+(?:\.\d+)?)\s*v\b", text)
+    resistance_match = re.search(r"\b(\d+(?:\.\d+)?)\s*(k|m)?\s*(?:ohms?|Ω)", text)
+    if not resistance_match:
+        resistance_match = re.search(r"\b(\d+(?:\.\d+)?)\s*(k|m)\s+(?:ohms?\s+)?resistor\b", text)
+    capacitance_match = re.search(r"\b(\d+(?:\.\d+)?)\s*(p|n|u|µ|μ|m)?\s*(?:f|farads?)\b", text)
+    missing = []
+    if not voltage_match:
+        missing.append("the DC supply voltage")
+    if not resistance_match:
+        missing.append("the resistor value")
+    if not capacitance_match:
+        missing.append("the capacitor value")
+    if missing:
+        raise HTTPException(status_code=422, detail="Please specify " + ", ".join(missing) + " to size and simulate the RC circuit.")
+
+    voltage = float(voltage_match.group(1))
+    resistance = float(resistance_match.group(1)) * {"k": 1_000, "m": 1_000_000}.get((resistance_match.group(2) or "").lower(), 1)
+    capacitance = float(capacitance_match.group(1)) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "μ": 1e-6, "m": 1e-3}.get((capacitance_match.group(2) or "").lower(), 1)
+    initial_voltage = voltage if re.search(r"\bdischarg", text) else 0.0
+    design = make_rc_design(prompt, voltage, resistance, capacitance, initial_voltage)
+    validate_generated_design(design)
+    validate_prompt_requirements(prompt, design)
+    return design
+
+
 def parse_passive_led_prompt(prompt: str) -> Optional[CircuitDesign]:
     text = re.sub(r"\s+", " ", prompt.lower())
     if not re.search(r"\bleds?\b", text):
         return None
     allowed_words = {
-        "a", "an", "the", "and", "with", "to", "in", "on", "at", "from", "of", "for", "using", "use", "connect", "connected", "make", "build", "design", "create", "circuit", "please", "simple", "basic", "safe", "suitable", "correct", "polarity", "red", "led", "leds", "battery", "powered", "dc", "supply", "power", "voltage", "v", "k", "series", "parallel", "current", "limiting", "resistor", "resistors", "ohm", "ohms", "each", "branch", "branches", "one", "single", "two", "three", "four", "five", "six", "seven", "eight", "wire", "wires", "the", "nominal", "approx", "about", "around", "please", "at", "with",
+        "a", "an", "the", "and", "with", "to", "in", "on", "at", "from", "of", "for", "by", "using", "use", "connect", "connected", "make", "build", "design", "create", "circuit", "please", "simple", "basic", "safe", "suitable", "correct", "polarity", "red", "led", "leds", "battery", "powered", "dc", "supply", "power", "voltage", "v", "k", "series", "parallel", "current", "limiting", "resistor", "resistors", "ohm", "ohms", "each", "branch", "branches", "one", "single", "two", "three", "four", "five", "six", "seven", "eight", "wire", "wires", "the", "nominal", "approx", "about", "around", "please", "at", "with",
     }
     words = set(re.findall(r"[a-z]+", text))
     if words - allowed_words:
@@ -1737,19 +2055,39 @@ def generate_circuit_endpoint(req: GenerateRequest, response: Response):
         design.drcReport = run_drc(design)
         return design
 
+    rc_design = parse_rc_prompt(req.prompt)
+    if rc_design:
+        return rc_design
+
     passive_led = parse_passive_led_prompt(req.prompt)
     if passive_led:
         return passive_led
 
-    # Prefer the configured provider for typed prompts. Provider failures are
-    # returned to the caller instead of being disguised as a template success.
-    api_key = os.getenv("GEMINI_API_KEY")
-    if api_key and api_key != "your_gemini_api_key_here":
-        try:
-            return generate_with_gemini(req.prompt, api_key)
-        except Exception as error:
-            print(f"AI circuit generation failed validation or provider checks: {type(error).__name__}")
-            raise HTTPException(status_code=502, detail="AI circuit generation failed validation. Refine the prompt or try again; no substitute circuit was returned.") from error
+    prompt = req.prompt
+    has_led = re.search(r"\bled\b", prompt, re.IGNORECASE)
+    has_button = re.search(r"\b(?:push[\s-]?button|button|switch)\b", prompt, re.IGNORECASE)
+    if re.search(r"\besp[\s-]?32\b", prompt, re.IGNORECASE) and has_button and has_led:
+        design = make_esp32_pushbutton_led_design(prompt)
+        validate_generated_design(design)
+        validate_prompt_requirements(prompt, design)
+        return design
+
+    has_multiple_leds = re.search(r"\b(?:[2-9]|\d{2,}|two|three|four|five|six|seven|eight)\s+leds?\b", prompt, re.IGNORECASE)
+    if (
+        re.search(r"\b(?:arduino(?:\s*uno)?|uno)\b", prompt, re.IGNORECASE)
+        and has_led
+        and not has_multiple_leds
+        and not re.search(r"\b(?:chaser|traffic|sequence|sequencing|pattern)\b", prompt, re.IGNORECASE)
+    ):
+        if has_button:
+            design = make_button_led_design(prompt)
+        elif re.search(r"\b(?:blink(?:s|ing)?|flash(?:es|ing)?)\b", prompt, re.IGNORECASE):
+            design = make_blink_led_design(prompt)
+        else:
+            design = make_arduino_led_design(prompt)
+        validate_generated_design(design)
+        validate_prompt_requirements(prompt, design)
+        return design
 
     def validated_curated(design: CircuitDesign) -> CircuitDesign:
         try:
@@ -1819,4 +2157,31 @@ def generate_circuit_endpoint(req: GenerateRequest, response: Response):
         design.warnings = []
         return validated_curated(design)
 
-    raise HTTPException(status_code=503, detail="No AI provider is configured for this prompt. Add GEMINI_API_KEY to the backend environment or choose a supported Quick Start or battery LED circuit. No unrelated template was substituted.")
+    api_key = os.getenv("GEMINI_API_KEY")
+    if api_key and api_key != "your_gemini_api_key_here":
+        try:
+            return generate_with_gemini(req.prompt, api_key)
+        except GeminiProviderError as error:
+            print(f"Gemini provider request failed; status={error.status_code or 'unknown'}.")
+            if error.status_code == 429:
+                detail = "Gemini rejected the request because the project may be rate-limited or out of quota. Check provider quota and billing, then retry."
+            elif error.status_code in {401, 403}:
+                detail = "Gemini authentication or model access failed. Verify the backend GEMINI_API_KEY and API access in the deployment settings; never put the key in the browser."
+            elif error.status_code == 404:
+                detail = "The configured Gemini model is unavailable to this project. Check GEMINI_MODEL and select a model enabled for the API key."
+            elif error.status_code in {500, 503}:
+                detail = "Gemini is temporarily unavailable or at capacity. The backend retried once; wait briefly and retry, or select another enabled model with GEMINI_MODEL."
+            else:
+                detail = "Gemini could not complete the request. Check the backend API key, model availability, provider quota, and Vercel function logs; the key is not included in this response."
+            raise HTTPException(status_code=502, detail=detail) from None
+        except GeneratedDesignValidationError as error:
+            print(f"Gemini returned an invalid design after two attempts: {error.reason[:300]}")
+            raise HTTPException(
+                status_code=502,
+                detail=f"Gemini returned a design that failed validation after two attempts: {error.reason}. Refine the requirements or check the provider logs; no substitute circuit was returned.",
+            ) from None
+        except Exception as error:
+            print(f"Unexpected circuit generation failure ({type(error).__name__}).")
+            raise HTTPException(status_code=500, detail="An unexpected circuit-generation backend error occurred. Check the backend logs; no substitute circuit was returned.") from None
+
+    raise HTTPException(status_code=503, detail="No local design matched this prompt, and no AI provider is configured. Select a supported Quick Start or refine the prompt. No unrelated template was substituted.")

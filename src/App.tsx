@@ -219,6 +219,7 @@ function App() {
                 {activeTab === 'schematic' && (
                   <Suspense fallback={<div className="circuit-3d-loading" role="status">Loading circuit...</div>}>
                     <Circuit3DViewer
+                      key={design.id}
                       design={design}
                       selectedComponentId={selected3DComponentId}
                       onSelectComponent={setSelected3DComponentId}

@@ -34,6 +34,7 @@ export type ElectricalModel =
   | { kind: 'resistor'; resistanceOhms: number }
   | { kind: 'dcSource'; voltage: number; positivePin: string; negativePin: string }
   | { kind: 'led'; forwardVoltage: number; seriesResistanceOhms?: number; anodePin: string; cathodePin: string }
+  | { kind: 'capacitor'; capacitanceFarads: number; positivePin: string; negativePin: string; initialVoltage?: number }
   | { kind: 'visualOnly'; reason: string };
 
 export interface PinMapping {
@@ -71,5 +72,9 @@ export interface CircuitDesign {
   warnings: string[];
   drcReport?: DrcRule[];
   labGuide?: LabGuide;
-  simulation?: { support: 'dc-resistive'; assumptions: string[] };
+  simulation?: {
+    support: 'dc-resistive' | 'rc-transient';
+    assumptions: string[];
+    initialCapacitorVoltage?: number;
+  };
 }

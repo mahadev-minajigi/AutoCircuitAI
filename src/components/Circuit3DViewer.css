@@ -21,6 +21,23 @@
 .dc-readout { display:flex; align-items:center; flex-wrap:wrap; gap:7px 14px; margin-top:9px; padding:9px 11px; border:1px solid #cde2da; border-radius:8px; background:#f2faf6; color:#5c7470; font-size:.65rem; }
 .dc-readout strong { color:#246f5c; }
 .dc-readout b { color:#213c3a; font-family:var(--font-mono); font-weight:700; }
+.visual-only-notice { margin-top:9px; padding:8px 10px; border:1px solid #e8dcc0; border-radius:7px; background:#fffaf0; color:#78633c; font-size:.64rem; line-height:1.45; }
+.visual-only-notice strong { color:#65502b; }
+.circuit-simulation-controls { display:flex; flex-wrap:wrap; gap:6px; margin-top:9px; }
+.circuit-simulation-controls button { display:flex; align-items:center; gap:5px; padding:6px 9px; border:1px solid #d5e0df; border-radius:6px; background:#fff; color:#40565c; font-size:.65rem; cursor:pointer; }
+.circuit-simulation-controls button:hover { border-color:#83b8ad; background:#eff8f5; color:#168477; }
+.rc-simulation-readout { display:flex; flex-direction:column; gap:10px; margin-top:9px; padding:11px 12px; border:1px solid #cde2da; border-radius:8px; background:#f2faf6; color:#5c7470; font-size:.65rem; }
+.rc-simulation-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.rc-simulation-heading > div { display:flex; min-width:0; flex-direction:column; gap:4px; }
+.rc-simulation-heading strong { color:#246f5c; }
+.rc-simulation-heading small,.rc-simulation-readout > small { color:#718187; font-size:.61rem; line-height:1.45; }
+.rc-simulation-heading label { display:flex; align-items:center; gap:5px; color:#63777a; white-space:nowrap; }
+.rc-simulation-heading select { padding:5px; border:1px solid #d5e0df; border-radius:5px; background:white; color:#40565c; font-size:.65rem; }
+.rc-live-values { display:flex; flex-wrap:wrap; gap:7px 14px; }
+.rc-live-values b { color:#213c3a; font-family:var(--font-mono); }
+.rc-transient-graph { width:100%; height:130px; overflow:visible; border:1px solid #dce8e3; border-radius:6px; background:#fff; }
+.rc-transient-graph > path:first-child { fill:none; stroke:#e3ece8; stroke-width:1; }
+.rc-transient-curve { fill:none; stroke:#168477; stroke-width:3; stroke-linecap:round; stroke-linejoin:round; }
 .component-inspector { display:flex; align-items:center; flex-wrap:wrap; gap:8px 14px; margin-top:9px; padding:10px 12px; border:1px solid var(--border-color); border-radius:8px; background:var(--bg-panel); color:var(--text-muted); font-size:.65rem; }
 .component-inspector > div:first-child { flex:1 1 100%; display:flex; flex-direction:column; gap:3px; }
 .component-inspector > div:first-child strong { color:var(--text-main); font-size:.75rem; }
@@ -48,4 +65,6 @@
   .circuit-3d-tip { right:6px; bottom:55px; }
   .circuit-3d-timeline-heading { flex-wrap:wrap; }
   .circuit-3d-timeline-status { margin-left:0; }
+  .rc-simulation-heading { flex-direction:column; }
+  .rc-simulation-heading label { white-space:normal; }
 }
