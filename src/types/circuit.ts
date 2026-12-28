@@ -24,7 +24,17 @@ export interface Component {
   operatingVoltage?: number; // Added for DRC (e.g. 3.3 or 5)
   maxCurrent_mA?: number;    // Estimated maximum operating current consumed in this design
   pinDescriptions?: Record<string, string>; // e.g. { "VCC": "3.3V Power", "SDA": "I2C Data" }
+  /** Explicit model parameters used by the supported numerical simulator. */
+  electricalModel?: ElectricalModel;
+  /** Optional normalized placement hint for circuit views. */
+  position?: { x: number; z: number; rotation?: number };
 }
+
+export type ElectricalModel =
+  | { kind: 'resistor'; resistanceOhms: number }
+  | { kind: 'dcSource'; voltage: number; positivePin: string; negativePin: string }
+  | { kind: 'led'; forwardVoltage: number; seriesResistanceOhms?: number; anodePin: string; cathodePin: string }
+  | { kind: 'visualOnly'; reason: string };
 
 export interface PinMapping {
   mcuPin: string;
@@ -36,6 +46,13 @@ export interface PinMapping {
   protocol: 'GPIO' | 'I2C' | 'SPI' | 'UART' | 'ADC' | 'PWM' | 'Power' | 'GND' | 'I2S';
   description: string;
   wireColor?: string; // Standard practical breadboard wire color (e.g. Red for 3.3V, Black for GND, Yellow for SDA)
+  netId?: string;
+}
+
+export interface ElectricalNet {
+  id: string;
+  name: string;
+  terminals: Array<{ componentId: string; pin: string }>;
 }
 
 export interface DrcRule {
@@ -49,8 +66,10 @@ export interface CircuitDesign {
   description: string;
   components: Component[];
   pinMappings: PinMapping[];
+  nets?: ElectricalNet[];
   firmwareCode: string;
   warnings: string[];
   drcReport?: DrcRule[];
   labGuide?: LabGuide;
+  simulation?: { support: 'dc-resistive'; assumptions: string[] };
 }

@@ -18,6 +18,14 @@
 .circuit-3d-controls button.powered { color:#148774; }
 .circuit-3d-tip { position:absolute; right:10px; bottom:15px; padding:6px 8px; border:1px solid #d4dfdd; border-radius:6px; background:rgba(255,255,255,.9); color:#63777a; font-size:.61rem; pointer-events:none; }
 .circuit-3d-tip span { margin-right:4px; color:#278a7d; font-weight:800; }
+.dc-readout { display:flex; align-items:center; flex-wrap:wrap; gap:7px 14px; margin-top:9px; padding:9px 11px; border:1px solid #cde2da; border-radius:8px; background:#f2faf6; color:#5c7470; font-size:.65rem; }
+.dc-readout strong { color:#246f5c; }
+.dc-readout b { color:#213c3a; font-family:var(--font-mono); font-weight:700; }
+.component-inspector { display:flex; align-items:center; flex-wrap:wrap; gap:8px 14px; margin-top:9px; padding:10px 12px; border:1px solid var(--border-color); border-radius:8px; background:var(--bg-panel); color:var(--text-muted); font-size:.65rem; }
+.component-inspector > div:first-child { flex:1 1 100%; display:flex; flex-direction:column; gap:3px; }
+.component-inspector > div:first-child strong { color:var(--text-main); font-size:.75rem; }
+.component-inspector > div:first-child p { margin:0; line-height:1.45; }
+.component-inspector-pins { flex:1 1 100%; }
 .circuit-3d-timeline { display:flex; flex-direction:column; gap:7px; margin-top:10px; padding:10px 12px; border:1px solid #dce5e4; border-radius:9px; background:#f7faf9; }
 .circuit-3d-timeline-heading { display:flex; align-items:center; gap:10px; color:#63777a; font-size:.64rem; }
 .circuit-3d-timeline-heading > span:first-child,.circuit-3d-timeline-status { display:flex; align-items:center; gap:5px; }

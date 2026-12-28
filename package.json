@@ -8,6 +8,7 @@
     "dev:backend": "python -m uvicorn api.index:app --reload --host 127.0.0.1 --port 8000",
     "dev:full": "concurrently -k -n api,web -c blue,green \"npm:dev:backend\" \"npm:dev\"",
     "build": "tsc -b && vite build",
+    "test": "node --experimental-strip-types --test tests/circuitSimulation.test.mjs && python -m unittest discover -s tests -p test_*.py -v",
     "lint": "oxlint",
     "preview": "vite preview"
   },

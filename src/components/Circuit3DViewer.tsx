@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Activity, Clock3, Minus, Plus, RotateCcw, RotateCw, Sparkles, Waypoints, Zap } from 'lucide-react';
 import type { CircuitDesign, Component, PinMapping } from '../types/circuit';
 import { analyzeFirmwareForSimulation, firmwareDrivesPin, getLedStatesAt, getOutputStateAt } from '../services/firmwareSimulation';
+import { solveDcCircuit } from '../services/circuitSimulation';
 import './Circuit3DViewer.css';
 
 interface Circuit3DViewerProps {
@@ -15,6 +16,7 @@ interface Circuit3DViewerProps {
 interface PartPosition {
   x: number;
   z: number;
+  rotation?: number;
 }
 
 interface CircuitWire {
@@ -57,8 +59,9 @@ function createPositions(components: Component[]) {
   peripherals.forEach((component, index) => {
     const angle = -Math.PI / 2 + (Math.PI * 2 * index) / Math.max(peripherals.length, 1);
     positions.set(component.id, {
-      x: Math.cos(angle) * radius,
-      z: Math.sin(angle) * radius * 0.78,
+      x: component.position ? Math.max(-1, Math.min(1, component.position.x)) * radius : Math.cos(angle) * radius,
+      z: component.position ? Math.max(-1, Math.min(1, component.position.z)) * radius * 0.78 : Math.sin(angle) * radius * 0.78,
+      rotation: component.position?.rotation ?? 0,
     });
   });
   return { mcu, positions };
@@ -365,13 +368,15 @@ function createPartMesh(component: Component, selected: boolean): { group: THREE
 
   const terminalMaterial = makeMaterial(0xd7b566, 0.28);
   const terminalGeometry = new THREE.CylinderGeometry(1.5, 1.5, 6, 8);
-  for (const side of [-1, 1]) {
-    for (const offset of [-0.28, 0.28]) {
-      const terminal = new THREE.Mesh(terminalGeometry, terminalMaterial);
-      terminal.position.set(side * (width / 2 + 1), 2.5, depth * offset);
-      group.add(terminal);
-    }
-  }
+  const pinsPerSide = Math.ceil(component.pins.length / 2);
+  component.pins.forEach((_pin, index) => {
+    const side = index % 2 === 0 ? -1 : 1;
+    const pinOnSide = Math.floor(index / 2);
+    const offset = pinsPerSide <= 1 ? 0 : (pinOnSide / (pinsPerSide - 1) - 0.5) * 0.56;
+    const terminal = new THREE.Mesh(terminalGeometry, terminalMaterial);
+    terminal.position.set(side * (width / 2 + 1), 2.5, depth * offset);
+    group.add(terminal);
+  });
 
   const nameLabel = makeLabel(component.name);
   if (nameLabel) {
@@ -394,9 +399,17 @@ function mcuPinPosition(pin: string): THREE.Vector3 {
   return new THREE.Vector3(-56, 5, offset * 0.55);
 }
 
-function connectPoint(position: PartPosition, component: Component) {
-  const [, height, depth] = componentDimensions(component);
-  return new THREE.Vector3(position.x, height + 7, position.z + depth / 2);
+function componentPinPosition(position: PartPosition, component: Component, pinName: string) {
+  const [width, , depth] = componentDimensions(component);
+  const pinIndex = Math.max(0, component.pins.indexOf(pinName));
+  const side = pinIndex % 2 === 0 ? -1 : 1;
+  const pinCount = Math.max(component.pins.length, 1);
+  const pinOnSide = Math.floor(pinIndex / 2);
+  const pinsPerSide = Math.ceil(pinCount / 2);
+  const z = pinsPerSide <= 1 ? 0 : (pinOnSide / (pinsPerSide - 1) - 0.5) * depth * 0.56;
+  const point = new THREE.Vector3(side * (width / 2 + 1), 5.5, z);
+  point.applyAxisAngle(new THREE.Vector3(0, 1, 0), position.rotation ?? 0);
+  return point.add(new THREE.Vector3(position.x, 0, position.z));
 }
 
 function buildWire(
@@ -416,9 +429,9 @@ function buildWire(
   const sourcePosition = positions.get(sourceComponent?.id ?? '');
   if (!sourceComponent || !sourcePosition) return null;
   const start = mapping.sourceComponentId
-    ? connectPoint(sourcePosition, sourceComponent).add(new THREE.Vector3(index % 2 ? 3 : -3, 2, 0))
+    ? componentPinPosition(sourcePosition, sourceComponent, mapping.sourceComponentPin || mapping.mcuPin)
     : mcuPinPosition(mapping.mcuPin);
-  const end = connectPoint(targetPosition, targetComponent);
+  const end = componentPinPosition(targetPosition, targetComponent, mapping.componentPin);
   const rise = 16 + (index % 4) * 3;
   const curve = new THREE.CatmullRomCurve3([
     start,
@@ -460,13 +473,17 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
   const simulationElapsedRef = useRef(0);
   const simulationPlan = useMemo(() => analyzeFirmwareForSimulation(design), [design]);
   const simulationPlanRef = useRef(simulationPlan);
+  const dcSimulation = useMemo(() => solveDcCircuit(design), [design]);
+  const dcSimulationRef = useRef(dcSimulation);
   const [camera, setCamera] = useState({ labels: true, wires: true, powered: true });
   const [simulationTimeMs, setSimulationTimeMs] = useState(0);
   const [renderError, setRenderError] = useState<string | null>(null);
   const mcu = design.components.find(component => component.category === 'MCU');
+  const selectedComponent = design.components.find(component => component.id === selectedComponentId);
 
   useEffect(() => { onSelectRef.current = onSelectComponent; }, [onSelectComponent]);
   useEffect(() => { simulationPlanRef.current = simulationPlan; }, [simulationPlan]);
+  useEffect(() => { dcSimulationRef.current = dcSimulation; }, [dcSimulation]);
   useEffect(() => {
     simulationElapsedRef.current = 0;
   }, [design.id]);
@@ -526,9 +543,8 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
     gridMaterial.opacity = 0.34;
     scene.add(grid);
 
-    const boardGroup = new THREE.Group();
-    addMcuBoardDetails(scene, boardGroup);
     const { mcu: generatedMcu, positions } = createPositions(design.components);
+    if (generatedMcu) addMcuBoardDetails(scene, new THREE.Group());
     const partGroups = new Map<string, THREE.Group>();
     const labels: THREE.Sprite[] = [];
     const leds: CircuitLed[] = [];
@@ -539,6 +555,7 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
       const { group: partGroup, led } = createPartMesh(component, false);
       if (led) leds.push(led);
       partGroup.position.set(position.x, 3, position.z);
+      partGroup.rotation.y = position.rotation ?? 0;
       partGroup.traverse(object => {
         if (object instanceof THREE.Sprite && object.userData.label) labels.push(object);
       });
@@ -647,11 +664,15 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
         }
       });
       leds.forEach(led => {
-        const lit = ledStates.get(led.componentId) === true;
-        led.lens.material.emissiveIntensity = lit ? 1.8 : 0.04;
-        led.lens.material.opacity = lit ? 0.98 : 0.64;
-        led.glow.material.opacity = lit ? 0.2 : 0;
-        led.glow.scale.setScalar(lit ? 1.12 : 0.86);
+        const dcResult = dcSimulationRef.current;
+        const current = Math.abs(dcResult.componentCurrents[led.componentId] ?? 0);
+        const dcBrightness = dcResult.supported && poweredRef.current ? Math.min(1, current / 0.012) : 0;
+        const lit = dcResult.supported ? dcBrightness > 0 : ledStates.get(led.componentId) === true;
+        const brightness = dcResult.supported ? dcBrightness : (lit ? 1 : 0);
+        led.lens.material.emissiveIntensity = 0.04 + brightness * 1.8;
+        led.lens.material.opacity = 0.64 + brightness * 0.34;
+        led.glow.material.opacity = brightness * 0.2;
+        led.glow.scale.setScalar(0.86 + brightness * 0.26);
       });
       renderer.render(scene, viewCamera);
       frame = requestAnimationFrame(animate);
@@ -791,8 +812,26 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
           <button className={camera.labels ? 'selected' : ''} onClick={() => setCamera(current => ({ ...current, labels: !current.labels }))} title="Toggle component labels" aria-label="Toggle component labels"><Sparkles size={16} /></button>
           <button className={camera.powered ? 'powered' : ''} onClick={togglePowered} title={camera.powered ? 'Pause visual simulation' : 'Run visual simulation'} aria-label={camera.powered ? 'Pause simulation' : 'Run simulation'}><Zap size={17} /></button>
         </div>
-        <div className="circuit-3d-tip" title={simulationPlan.message}>{camera.powered ? (simulationPlan.isSupported ? 'Firmware outputs · visual model' : 'Firmware not simulated') : 'Visual simulation paused'} · {mcu?.name ?? 'Board not identified'}</div>
+        <div className="circuit-3d-tip" title={dcSimulation.supported ? dcSimulation.message : simulationPlan.message}>{camera.powered ? (dcSimulation.supported ? `DC solved · ${(dcSimulation.totalSupplyCurrent * 1000).toFixed(2)} mA` : simulationPlan.isSupported ? 'Firmware outputs · visual model' : 'Firmware not simulated') : 'Simulation paused'} · {mcu?.name ?? 'Passive circuit'}</div>
       </div>
+      {dcSimulation.supported && (
+        <div className="dc-readout" role="status" aria-label="Calculated DC readings">
+          <strong>Calculated DC operating point</strong>
+          <span>Supply current <b>{(dcSimulation.totalSupplyCurrent * 1000).toFixed(2)} mA</b></span>
+          {design.components.filter(component => component.electricalModel?.kind === 'led').map(component => (
+            <span key={component.id}>{component.name} <b>{(Math.abs(dcSimulation.componentCurrents[component.id] ?? 0) * 1000).toFixed(2)} mA</b></span>
+          ))}
+        </div>
+      )}
+      {selectedComponent && (
+        <aside className="component-inspector" aria-label={`${selectedComponent.name} specifications`}>
+          <div><span className="workspace-eyebrow">SELECTED COMPONENT</span><strong>{selectedComponent.name}</strong><p>{selectedComponent.description}</p></div>
+          <span>{selectedComponent.package}</span>
+          {selectedComponent.operatingVoltage !== undefined && <span>{selectedComponent.operatingVoltage} V nominal</span>}
+          {selectedComponent.electricalModel && <span>Model: {selectedComponent.electricalModel.kind}</span>}
+          <div className="component-inspector-pins">Pins: {selectedComponent.pins.join(', ')}</div>
+        </aside>
+      )}
       <div className={`circuit-3d-timeline ${simulationPlan.isSupported ? 'is-supported' : ''}`}>
         <div className="circuit-3d-timeline-heading">
           <span><Clock3 size={14} /> TIME VIEW</span>
@@ -817,7 +856,7 @@ const Circuit3DViewer: React.FC<Circuit3DViewerProps> = ({ design, selectedCompo
             setSimulationTimeMs(nextTime);
           }}
         />
-        <small>{simulationPlan.isSupported ? 'LED states and output pulses follow this modeled loop time. This is a visual preview, not an electrical simulation.' : simulationPlan.message}</small>
+        <small>{dcSimulation.supported ? dcSimulation.message : simulationPlan.isSupported ? 'LED states and output pulses follow this modeled loop time. This is a visual preview, not an electrical simulation.' : simulationPlan.message}</small>
       </div>
       <footer className="circuit-3d-legend">
         {Object.entries(protocolColors).map(([protocol, color]) => (

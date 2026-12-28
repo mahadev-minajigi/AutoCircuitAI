@@ -1,12 +1,19 @@
 import type { CircuitDesign, DrcRule } from '../types/circuit';
 import { buttonLedTemplate, motorControllerTemplate, templates } from '../data/circuitTemplates';
+import { solveDcCircuit } from './circuitSimulation';
 
 export function runDRC(design: CircuitDesign): DrcRule[] {
   const rules: DrcRule[] = [];
   const mcu = design.components.find(c => c.category === 'MCU');
 
   if (!mcu) {
-    rules.push({ type: 'Error', message: 'No Microcontroller (MCU) found in design | No main controller is available for the prototype. | Add an MCU such as ESP32 or STM32 to continue.' });
+    const dc = solveDcCircuit(design);
+    if (dc.supported) {
+      rules.push({ type: 'Pass', message: `Passive DC circuit solved | Supply current ${dc.totalSupplyCurrent.toFixed(4)} A using declared source, resistor, and LED models. | Review the model assumptions before building.` });
+      dc.warnings.forEach(message => rules.push({ type: 'Warning', message }));
+    } else {
+      rules.push({ type: 'Error', message: `No supported controller or electrical model | ${dc.message} | Add a modeled source or use a supported MCU design.` });
+    }
     return rules;
   }
 
@@ -445,52 +452,33 @@ export function generateCircuitLocal(prompt: string, preset?: string): CircuitDe
     return design;
   }
   if (preset && templates[preset]) {
-    const design = { ...templates[preset] };
+    const template = templates[preset];
+    const design = {
+      ...template,
+      id: `${preset}-${crypto.randomUUID()}`,
+      components: template.components.map(component => ({ ...component, pins: [...component.pins] })),
+      pinMappings: template.pinMappings.map(mapping => ({ ...mapping })),
+    };
     design.drcReport = runDRC(design);
     return design;
   }
 
-  let baseTemplate = templates['esp32-weather'];
-  const asksForFlightController = /\b(?:drone|flight[\s-]+controller|quadcopter|quadrotor|esc|brushless motor)\b|(?:motor.{0,20}pwm|pwm.{0,20}motor)/i.test(prompt);
-  if (asksForFlightController && /\b(?:stm32|mpu\s*6000|flight controller|drone|quadcopter|quadrotor)\b/i.test(prompt)) {
-    baseTemplate = templates['stm32-drone'];
-  } else if (/\b(?:pico|rp2040|synth|audio|i2s|dac|midi)\b/i.test(prompt)) {
-    baseTemplate = templates['rpi-pico-synth'];
-  } else if (/\b(?:bme280|weather|oled|ssd1306|environmental)\b/i.test(prompt) || /\btemperature\b/i.test(prompt) && /\b(?:humidity|pressure)\b/i.test(prompt)) {
-    baseTemplate = templates['esp32-weather'];
-  } else if (/\b(?:esp32|esp-32)\b/i.test(prompt)) {
-    baseTemplate = templates['esp32-weather'];
-  }
-
-  const components = baseTemplate.components.map(component => ({ ...component, pins: [...component.pins] }));
-
-  const generatedDesign: CircuitDesign = {
-    ...baseTemplate,
-    id: 'ai-generated-' + Math.random().toString(36).substring(7),
-    title: baseTemplate.title,
-    description: `Synthesized from: "${prompt}"`,
-    components,
-    pinMappings: baseTemplate.pinMappings.map(mapping => ({ ...mapping })),
-    warnings: []
-  };
-
-  generatedDesign.drcReport = runDRC(generatedDesign);
-
-  return generatedDesign;
+  throw new Error('This request needs the circuit-generation backend. Start the backend and configure GEMINI_API_KEY, or choose a listed Quick Start template. No unrelated circuit was substituted.');
 }
 
-export async function generateCircuit(prompt: string, preset?: string): Promise<CircuitDesign> {
+export async function generateCircuit(prompt: string, preset?: string, signal?: AbortSignal): Promise<CircuitDesign> {
   let response: Response;
   try {
     response = await fetch('/api/generate', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      signal,
       body: JSON.stringify({ prompt, preset }),
     });
-  } catch {
-    return generateCircuitLocal(prompt, preset);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new Error('Could not reach the circuit backend. Start both services with npm run dev:full, then retry.');
   }
 
   if (!response.ok) {

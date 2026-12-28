@@ -30,7 +30,7 @@ const DesignHistory: React.FC<DesignHistoryProps> = ({ history, currentDesignId,
           const mcu = entry.design.components.find(c => c.category === 'MCU');
           return (
             <div
-              key={entry.timestamp}
+              key={entry.design.id}
               className={`history-item ${isActive ? 'active' : ''}`}
               onClick={() => onSelect(entry)}
               role="button"

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState, useEffect, useCallback } from 'react';
+import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import Header from './components/Header';
 import PromptStudio from './components/PromptStudio';
 import PinoutTable from './components/PinoutTable';
@@ -29,6 +29,10 @@ function App() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [selected3DComponentId, setSelected3DComponentId] = useState<string | null>(null);
+  const generationSequence = useRef(0);
+  const generationController = useRef<AbortController | null>(null);
+
+  useEffect(() => () => generationController.current?.abort(), []);
 
   const showToast = useCallback((message: string, type: ToastMessage['type'] = 'info') => {
     const id = Math.random().toString(36).substring(7);
@@ -53,37 +57,38 @@ function App() {
   }, [design]);
 
   const handlePromptSubmit = async (prompt: string, preset?: string) => {
+    generationController.current?.abort();
+    const controller = new AbortController();
+    generationController.current = controller;
+    const requestSequence = ++generationSequence.current;
     setIsGenerating(true);
     setGeneratingStep(0);
 
-    // Simulate progressive workflow steps
     const stepInterval = setInterval(() => {
       setGeneratingStep(prev => {
-        if (prev >= workflowSteps.length - 1) {
-          clearInterval(stepInterval);
-          return prev;
-        }
-        return prev + 1;
+        return Math.min(prev + 1, workflowSteps.length - 1);
       });
-    }, 150);
+    }, 500);
 
-    setTimeout(async () => {
+    try {
+      const result = await generateCircuit(prompt, preset, controller.signal);
+      if (requestSequence !== generationSequence.current || controller.signal.aborted) return;
+      setDesign(result);
+      setSelected3DComponentId(null);
+      setHistory(prev => [...prev, { design: result, prompt, timestamp: Date.now() }]);
+      setActiveTab('schematic');
+      showToast(`Design ready: ${result.title}`, 'success');
+    } catch (error) {
+      if (controller.signal.aborted || requestSequence !== generationSequence.current) return;
+      const message = error instanceof Error ? error.message : 'Circuit generation failed.';
+      showToast(message, 'error');
+    } finally {
       clearInterval(stepInterval);
-      setGeneratingStep(workflowSteps.length - 1);
-      try {
-        const result = await generateCircuit(prompt, preset);
-        setDesign(result);
-        setSelected3DComponentId(null);
-        setHistory(prev => [...prev, { design: result, prompt, timestamp: Date.now() }]);
-        setActiveTab('schematic');
-        showToast(`Design ready: ${result.title}`, 'success');
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Circuit generation failed.';
-        showToast(message, 'error');
-      } finally {
+      if (requestSequence === generationSequence.current) {
         setIsGenerating(false);
+        generationController.current = null;
       }
-    }, 1500);
+    }
   };
 
   const handleHistorySelect = (entry: HistoryEntry) => {
